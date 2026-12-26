@@ -46,6 +46,10 @@ defmodule Greenlight.Config do
     Application.get_env(:greenlight, :cache_ttl_ms, :timer.minutes(5))
   end
 
+  def stats_flush_interval_ms do
+    Application.get_env(:greenlight, :stats_flush_interval_ms, :timer.seconds(60))
+  end
+
   def topic do
     Application.get_env(:greenlight, :topic, "greenlight:updates")
   end
@@ -204,7 +208,8 @@ defmodule Greenlight.Config do
       order_by: order_by,
       attributes: normalize_attributes(raw_attrs, type, schema),
       related: Keyword.get(opts, :related),
-      related_explicit?: Keyword.has_key?(opts, :related)
+      related_explicit?: Keyword.has_key?(opts, :related),
+      related_assocs: []
     }
   end
 
@@ -248,27 +253,79 @@ defmodule Greenlight.Config do
     end)
   end
 
-  defp maybe_infer_related(%{mode: :schema, related_explicit?: false} = entity, schema_to_type) do
-    related =
+  defp maybe_infer_related(%{mode: :schema} = entity, schema_to_type) do
+    assocs =
       entity.schema.__schema__(:associations)
-      |> Enum.map(&entity.schema.__schema__(:association, &1))
+      |> Enum.map(fn assoc_name -> {assoc_name, entity.schema.__schema__(:association, assoc_name)} end)
+
+    related_assocs =
+      assocs
       |> Enum.flat_map(fn
-        %Ecto.Association.BelongsTo{related: target_schema, owner_key: fk}
+        {assoc_name, %Ecto.Association.BelongsTo{related: target_schema}}
         when target_schema != entity.schema ->
           case Map.get(schema_to_type, target_schema) do
             nil -> []
-            target_type -> [{String.to_atom("#{target_type}_id"), fk}]
+            target_type -> [{assoc_name, target_type}]
+          end
+
+        {assoc_name, %Ecto.Association.HasThrough{through: through}} ->
+          case resolve_through_schema(entity.schema, through) do
+            target_schema when target_schema != nil and target_schema != entity.schema ->
+              case Map.get(schema_to_type, target_schema) do
+                nil -> []
+                target_type -> [{assoc_name, target_type}]
+              end
+
+            _ ->
+              []
+          end
+
+        {assoc_name, %Ecto.Association.Has{related: target_schema}}
+        when target_schema != entity.schema ->
+          case Map.get(schema_to_type, target_schema) do
+            nil -> []
+            target_type -> [{assoc_name, target_type}]
           end
 
         _ ->
           []
       end)
-      |> Enum.uniq_by(&elem(&1, 0))
 
-    %{entity | related: if(related == [], do: nil, else: related)}
+    related =
+      if entity.related_explicit? do
+        entity.related
+      else
+        inferred =
+          assocs
+          |> Enum.flat_map(fn
+            {_assoc_name, %Ecto.Association.BelongsTo{related: target_schema, owner_key: fk}}
+            when target_schema != entity.schema ->
+              case Map.get(schema_to_type, target_schema) do
+                nil -> []
+                target_type -> [{String.to_atom("#{target_type}_id"), fk}]
+              end
+
+            _ ->
+              []
+          end)
+          |> Enum.uniq_by(&elem(&1, 0))
+
+        if inferred == [], do: nil, else: inferred
+      end
+
+    %{entity | related: related, related_assocs: related_assocs}
   end
 
   defp maybe_infer_related(entity, _schema_to_type), do: entity
+
+  defp resolve_through_schema(schema, []), do: schema
+
+  defp resolve_through_schema(schema, [step | rest]) do
+    case schema.__schema__(:association, step) do
+      %{related: next_schema} -> resolve_through_schema(next_schema, rest)
+      _ -> nil
+    end
+  end
 
   defp normalize_attributes(attrs, entity_type, schema) when is_list(attrs) do
     Enum.map(attrs, fn

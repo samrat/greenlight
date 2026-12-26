@@ -38,9 +38,21 @@ defmodule Greenlight do
   def pubsub, do: Config.pubsub()
 
   def stats(flag), do: Stats.get(normalize_key(flag))
-  def all_stats, do: Stats.all()
-  def reset_stats(:all), do: Stats.reset(:all)
-  def reset_stats(flag), do: Stats.reset(normalize_key(flag))
+  def all_stats, do: Stats.all_local_deltas()
+  def flush_stats, do: Stats.flush()
+
+  def reset_stats(:all) do
+    Stats.reset(:all)
+    broadcast_change(:all)
+    :ok
+  end
+
+  def reset_stats(flag) do
+    key = normalize_key(flag)
+    Stats.reset(key)
+    broadcast_change(key)
+    :ok
+  end
 
   # ---------------------------------------------------------------------------
   # Evaluation API
@@ -550,12 +562,23 @@ defmodule Greenlight do
             }
           end)
 
-        {:ok, %{entity: Entity.summarize(type, record), flags: flags}}
+        related_entities = Entity.related_entities(type, record)
+
+        {:ok,
+         %{
+           entity: Entity.summarize(type, record),
+           related_entities: related_entities,
+           flags: flags
+         }}
     end
   end
 
   def search_entities(entity_type, query \\ "", limit \\ 10) do
     Entity.search(entity_type, query, limit)
+  end
+
+  def search_all_entities(query \\ "", limit \\ 12) do
+    Entity.search_all(query, limit)
   end
 
   def format_reason(:test_override), do: "Test override"
@@ -809,15 +832,15 @@ defmodule Greenlight do
   # ---------------------------------------------------------------------------
 
   defp extract_track_opt(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      {track?, rest} = Keyword.pop(opts, :track, true)
-
-      case Keyword.get(rest, :ctx) do
-        %{ids: _, records: _} = prebuilt -> {track?, prebuilt}
-        _ -> {track?, rest}
+    {track?, rest} =
+      case List.keytake(opts, :track, 0) do
+        {{:track, val}, remaining} when is_boolean(val) -> {val, remaining}
+        _ -> {true, opts}
       end
-    else
-      {true, opts}
+
+    case List.keyfind(rest, :ctx, 0) do
+      {:ctx, %{ids: _, records: _} = prebuilt} -> {track?, prebuilt}
+      _ -> {track?, rest}
     end
   end
 
@@ -972,7 +995,7 @@ defmodule Greenlight do
       |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
 
     known_by_key = Config.known_flags_by_key()
-    stats_map = Stats.all()
+    local_deltas = Stats.all_local_deltas()
 
     Enum.map(flags, fn flag ->
       hydrated_overrides =
@@ -1000,7 +1023,8 @@ defmodule Greenlight do
       rollout_by =
         if flag.rollout_by in [nil, ""], do: Config.default_rollout_by(), else: flag.rollout_by
 
-      flag_stats = Map.get(stats_map, flag.key, Stats.get(flag.key))
+      delta = Map.get(local_deltas, flag.key, Stats.local_delta(flag.key))
+      flag_stats = Stats.merge(flag, delta)
 
       base = %{
         id: flag.id,

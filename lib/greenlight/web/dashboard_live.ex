@@ -79,6 +79,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:page_title, "#{title} · Feature Flags")
       |> assign(:title, title)
       |> assign(:back_link, back_link)
+      |> assign(:base_path, nil)
       |> assign(:entities, entities)
       |> assign(:view_mode, "flags")
       |> assign(:flags, flags)
@@ -129,11 +130,125 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:lookup_search, "")
       |> assign(:lookup_results, initial_lookup_results)
       |> assign(:selected_entity, nil)
+      |> assign(:related_entities, [])
       |> assign(:entity_flags, [])
+      # Quick-jump fuzzy search palette (`/` shortcut)
+      |> assign(:palette_open, false)
+      |> assign(:palette_query, "")
+      |> assign(:palette_results, [])
+      |> assign(:palette_index, 0)
       |> sync_selected_assigns()
       |> recompute_simulation()
 
     {:ok, socket}
+  end
+
+  @impl true
+  def handle_params(params, uri, socket) do
+    base_path = URI.parse(uri).path
+    socket = assign(socket, :base_path, base_path)
+
+    view_mode =
+      case Map.get(params, "tab") do
+        mode when mode in ~w(flags segments entity) -> mode
+        _ -> "flags"
+      end
+
+    socket =
+      socket
+      |> assign(:view_mode, view_mode)
+      |> assign(:show_new_form, false)
+      |> assign(:show_new_segment_form, false)
+      |> assign(:palette_open, false)
+      |> apply_url_params(view_mode, params)
+
+    {:noreply, socket}
+  end
+
+  defp apply_url_params(socket, "flags", params) do
+    flag_key =
+      case Map.get(params, "flag") do
+        key when is_binary(key) and key != "" ->
+          if Enum.any?(socket.assigns.flags, &(&1.key == key)),
+            do: key,
+            else: socket.assigns.selected_key
+
+        _ ->
+          socket.assigns.selected_key
+      end
+
+    socket
+    |> assign(:selected_key, flag_key)
+    |> assign(:rule_error, nil)
+    |> sync_selected_assigns()
+    |> recompute_simulation()
+  end
+
+  defp apply_url_params(socket, "segments", params) do
+    seg_key =
+      case Map.get(params, "segment") do
+        key when is_binary(key) and key != "" ->
+          if Enum.any?(socket.assigns.segments, &(&1.key == key)),
+            do: key,
+            else: socket.assigns.selected_segment_key
+
+        _ ->
+          socket.assigns.selected_segment_key
+      end
+
+    seg_results =
+      if is_binary(socket.assigns.seg_entity_type),
+        do: Greenlight.search_entities(socket.assigns.seg_entity_type, socket.assigns.seg_search, 8),
+        else: []
+
+    socket
+    |> assign(:selected_segment_key, seg_key)
+    |> assign(:seg_rule_error, nil)
+    |> assign(:seg_results, seg_results)
+    |> sync_selected_assigns()
+  end
+
+  defp apply_url_params(socket, "entity", params) do
+    requested_type = Map.get(params, "entity_type")
+    requested_id = Map.get(params, "entity_id")
+
+    entity_type =
+      if is_binary(requested_type) and valid_entity_type?(socket.assigns.entities, requested_type) do
+        requested_type
+      else
+        socket.assigns.lookup_entity_type
+      end
+
+    lookup_results =
+      if is_binary(entity_type),
+        do: Greenlight.search_entities(entity_type, socket.assigns.lookup_search, 10),
+        else: []
+
+    socket =
+      socket
+      |> assign(:lookup_entity_type, entity_type)
+      |> assign(:lookup_results, lookup_results)
+
+    if is_binary(entity_type) and is_binary(requested_id) and requested_id != "" do
+      case Greenlight.flags_for_entity(entity_type, requested_id) do
+        {:ok, %{entity: entity, related_entities: related, flags: entity_flags}} ->
+          socket
+          |> assign(:selected_entity, entity)
+          |> assign(:related_entities, related)
+          |> assign(:entity_flags, entity_flags)
+
+        {:error, :not_found} ->
+          socket
+          |> assign(:selected_entity, nil)
+          |> assign(:related_entities, [])
+          |> assign(:entity_flags, [])
+      end
+    else
+      socket
+      |> assign(:selected_entity, nil)
+      |> assign(:related_entities, [])
+      |> assign(:entity_flags, [])
+    end
   end
 
   @impl true
@@ -152,41 +267,122 @@ defmodule Greenlight.Web.DashboardLive do
     {:noreply, assign(socket, :notice, nil)}
   end
 
+  # ---------------------------------------------------------------------------
+  # Quick-Jump Fuzzy Search Palette (`/` shortcut)
+  # ---------------------------------------------------------------------------
+
+  def handle_event("open-palette", _params, socket) do
+    results = build_palette_results(socket, "")
+
+    {:noreply,
+     socket
+     |> assign(:palette_open, true)
+     |> assign(:palette_query, "")
+     |> assign(:palette_results, results)
+     |> assign(:palette_index, 0)}
+  end
+
+  def handle_event("close-palette", _params, socket) do
+    {:noreply, assign(socket, :palette_open, false)}
+  end
+
+  def handle_event("palette-search", %{"q" => q}, socket) do
+    query = q || ""
+    results = build_palette_results(socket, query)
+
+    {:noreply,
+     socket
+     |> assign(:palette_query, query)
+     |> assign(:palette_results, results)
+     |> assign(:palette_index, 0)}
+  end
+
+  def handle_event("palette-keydown", %{"key" => "Escape"}, socket) do
+    {:noreply, assign(socket, :palette_open, false)}
+  end
+
+  def handle_event("palette-keydown", %{"key" => "ArrowDown"}, socket) do
+    count = length(socket.assigns.palette_results)
+    next = if count == 0, do: 0, else: rem(socket.assigns.palette_index + 1, count)
+    {:noreply, assign(socket, :palette_index, next)}
+  end
+
+  def handle_event("palette-keydown", %{"key" => "ArrowUp"}, socket) do
+    count = length(socket.assigns.palette_results)
+    next = if count == 0, do: 0, else: rem(socket.assigns.palette_index - 1 + count, count)
+    {:noreply, assign(socket, :palette_index, next)}
+  end
+
+  def handle_event("palette-keydown", _params, socket), do: {:noreply, socket}
+
+  def handle_event("palette-submit", _params, socket) do
+    case Enum.at(socket.assigns.palette_results, socket.assigns.palette_index) do
+      nil -> {:noreply, socket}
+      item -> navigate_palette_item(socket, item)
+    end
+  end
+
+  def handle_event("palette-select", %{"kind" => "flag", "key" => key}, socket) do
+    navigate_palette_item(socket, %{kind: :flag, key: key})
+  end
+
+  def handle_event("palette-select", %{"kind" => "segment", "key" => key}, socket) do
+    navigate_palette_item(socket, %{kind: :segment, key: key})
+  end
+
+  def handle_event("palette-select", %{"type" => type, "id" => id}, socket) do
+    navigate_palette_item(socket, %{kind: :entity, entity_type: type, id: id})
+  end
+
+  def handle_event(
+        "palette-quick-override",
+        %{"type" => type, "id" => id, "enabled" => enabled_str},
+        socket
+      ) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        enabled = enabled_str == "true"
+        actor = current_actor_label(socket)
+
+        case Greenlight.set_override(key, type, id, enabled, updated_by: actor) do
+          {:ok, _} ->
+            action = if enabled, do: "Allowed", else: "Denied"
+
+            {:noreply,
+             socket
+             |> assign(:palette_open, false)
+             |> reload_all()
+             |> set_notice(:success, "#{action} :#{key} for #{type}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
   def handle_event("switch-view", %{"mode" => mode}, socket)
       when mode in ~w(flags segments entity) do
-    socket =
-      socket
-      |> assign(:view_mode, mode)
-      |> assign(:show_new_form, false)
-      |> assign(:show_new_segment_form, false)
-      |> then(fn s ->
-        cond do
-          mode == "entity" and is_binary(s.assigns.lookup_entity_type) ->
-            results =
-              Greenlight.search_entities(
-                s.assigns.lookup_entity_type,
-                s.assigns.lookup_search,
-                10
-              )
+    params =
+      case mode do
+        "flags" ->
+          maybe_put(%{"tab" => "flags"}, "flag", socket.assigns.selected_key)
 
-            assign(s, :lookup_results, results)
+        "segments" ->
+          maybe_put(%{"tab" => "segments"}, "segment", socket.assigns.selected_segment_key)
 
-          mode == "segments" and is_binary(s.assigns.seg_entity_type) ->
-            results =
-              Greenlight.search_entities(
-                s.assigns.seg_entity_type,
-                s.assigns.seg_search,
-                8
-              )
+        "entity" ->
+          base = maybe_put(%{"tab" => "entity"}, "entity_type", socket.assigns.lookup_entity_type)
 
-            assign(s, :seg_results, results)
+          case socket.assigns.selected_entity do
+            %{entity_type: t, id: id} -> Map.merge(base, %{"entity_type" => t, "entity_id" => id})
+            _ -> base
+          end
+      end
 
-          true ->
-            s
-        end
-      end)
-
-    {:noreply, socket}
+    {:noreply, push_dashboard_patch(socket, params)}
   end
 
   def handle_event("filter-flags", %{"q" => q}, socket) do
@@ -194,14 +390,7 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("select-flag", %{"key" => key}, socket) do
-    socket =
-      socket
-      |> assign(:selected_key, key)
-      |> assign(:rule_error, nil)
-      |> sync_selected_assigns()
-      |> recompute_simulation()
-
-    {:noreply, socket}
+    {:noreply, push_dashboard_patch(socket, %{"tab" => "flags", "flag" => key})}
   end
 
   def handle_event("reset-flag-stats", %{"key" => key}, socket) do
@@ -383,11 +572,7 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("select-segment", %{"key" => key}, socket) do
-    {:noreply,
-     socket
-     |> assign(:selected_segment_key, key)
-     |> assign(:seg_rule_error, nil)
-     |> sync_selected_assigns()}
+    {:noreply, push_dashboard_patch(socket, %{"tab" => "segments", "segment" => key})}
   end
 
   def handle_event("delete-segment", %{"key" => key}, socket) do
@@ -713,16 +898,12 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("select-lookup-entity", %{"type" => type, "id" => id}, socket) do
-    case Greenlight.flags_for_entity(type, id) do
-      {:ok, %{entity: entity, flags: entity_flags}} ->
-        {:noreply,
-         socket
-         |> assign(:selected_entity, entity)
-         |> assign(:entity_flags, entity_flags)}
-
-      {:error, :not_found} ->
-        {:noreply, set_notice(socket, :danger, "Entity not found.")}
-    end
+    {:noreply,
+     push_dashboard_patch(socket, %{
+       "tab" => "entity",
+       "entity_type" => type,
+       "entity_id" => id
+     })}
   end
 
   # ---------------------------------------------------------------------------
@@ -948,7 +1129,108 @@ defmodule Greenlight.Web.DashboardLive do
           height: 5px; border-radius: 9999px; background: var(--gl-subtle); overflow: hidden; margin-top: 4px;
         }
         #gl-root .gl-bar-fill { height: 100%; background: var(--gl-accent); }
+        #gl-root .gl-kbd {
+          display: inline-flex; align-items: center; justify-content: center;
+          min-width: 18px; height: 18px; padding: 0 5px; border-radius: 4px;
+          font-size: 10.5px; font-weight: 700;
+          background: var(--gl-subtle); border: 1px solid var(--gl-border-strong); color: var(--gl-muted);
+        }
+        #gl-root .gl-palette-backdrop {
+          position: fixed; inset: 0; z-index: 60;
+          background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(2px);
+          display: flex; align-items: flex-start; justify-content: center; padding: 10vh 16px 24px;
+        }
+        #gl-root .gl-palette-box {
+          width: 100%; max-width: 580px; background: var(--gl-card);
+          border: 1px solid var(--gl-border-strong); border-radius: 14px;
+          box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35); overflow: hidden;
+        }
+        #gl-root .gl-palette-head {
+          display: flex; align-items: center; gap: 10px;
+          padding: 12px 16px; border-bottom: 1px solid var(--gl-border);
+        }
+        #gl-root .gl-palette-input {
+          flex: 1; border: none; background: transparent; color: var(--gl-text);
+          font-size: 14px; outline: none;
+        }
+        #gl-root .gl-palette-list { max-height: 360px; overflow-y: auto; }
+        #gl-root .gl-palette-row {
+          padding: 10px 16px; display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; border-bottom: 1px solid var(--gl-border); cursor: pointer;
+        }
+        #gl-root .gl-palette-row:last-child { border-bottom: none; }
+        #gl-root .gl-palette-row.is-highlighted { background: var(--gl-accent-soft); }
+        #gl-root .gl-palette-row:hover { background: var(--gl-subtle); }
+        #gl-root .gl-palette-row.is-highlighted:hover { background: var(--gl-accent-soft); }
+        #gl-root .gl-palette-section {
+          padding: 6px 16px; font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+          letter-spacing: 0.05em; color: var(--gl-muted); background: var(--gl-bg);
+          border-bottom: 1px solid var(--gl-border);
+        }
+        #gl-root .gl-palette-foot {
+          padding: 8px 16px; background: var(--gl-bg); border-top: 1px solid var(--gl-border);
+          display: flex; align-items: center; justify-content: space-between;
+          font-size: 11px; color: var(--gl-muted);
+        }
       </style>
+
+      <script id="gl-palette-kbd" phx-update="ignore">
+        (function () {
+          if (window.__glPaletteBound) return;
+          window.__glPaletteBound = true;
+
+          function focusPaletteInput() {
+            requestAnimationFrame(function () {
+              var input = document.getElementById("gl-palette-input");
+              if (input && document.activeElement !== input) {
+                input.focus();
+                input.select();
+              }
+            });
+          }
+
+          var observer = new MutationObserver(function () {
+            var input = document.getElementById("gl-palette-input");
+            if (input && !input.dataset.glFocused) {
+              input.dataset.glFocused = "1";
+              focusPaletteInput();
+            }
+          });
+
+          function attachObserver() {
+            var root = document.getElementById("gl-root");
+            if (root) observer.observe(root, { childList: true, subtree: true });
+          }
+
+          attachObserver();
+          window.addEventListener("phx:page-loading-stop", attachObserver);
+
+          window.addEventListener("keydown", function (e) {
+            if (!document.getElementById("gl-root")) return;
+
+            var tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+            var inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+            var modal = document.getElementById("gl-palette-modal");
+
+            if (e.key === "Escape" && modal) {
+              var closeBtn = document.getElementById("close-palette-btn");
+              if (closeBtn) closeBtn.click();
+              return;
+            }
+
+            var isSlash = e.key === "/" && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey;
+            var isCmdK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
+
+            if ((isSlash || isCmdK) && !modal) {
+              var openBtn = document.getElementById("open-palette-btn");
+              if (openBtn) {
+                e.preventDefault();
+                openBtn.click();
+              }
+            }
+          });
+        })();
+      </script>
 
       <%!-- Top Bar --%>
       <header class="gl-header">
@@ -964,6 +1246,17 @@ defmodule Greenlight.Web.DashboardLive do
           </div>
 
           <div class="gl-flex">
+            <button
+              type="button"
+              id="open-palette-btn"
+              phx-click="open-palette"
+              class="gl-btn"
+              title="Fuzzy search flags, segments, users & teams (press / or ⌘K)"
+            >
+              <span class="gl-muted">Search</span>
+              <kbd class="gl-kbd">/</kbd>
+            </button>
+
             <div id="flags-view-switcher" class="gl-seg">
               <button
                 type="button"
@@ -1269,7 +1562,7 @@ defmodule Greenlight.Web.DashboardLive do
                     <%!-- Live Telemetry Strip --%>
                     <div id="flag-stats-strip" class="gl-stats-strip">
                       <div>
-                        <div class="gl-muted" style="font-size: 11px;">Evaluations (node)</div>
+                        <div class="gl-muted" style="font-size: 11px;">Evaluations</div>
                         <strong class="gl-mono" style="font-size: 15px;">
                           <%= @selected_flag.stats.total %>
                         </strong>
@@ -2076,6 +2369,23 @@ defmodule Greenlight.Web.DashboardLive do
                     <div class="gl-mono gl-muted" style="font-size: 11px; margin-top: 2px;">
                       <%= @selected_entity.id %>
                     </div>
+                    <%= if @related_entities != [] do %>
+                      <div class="gl-flex" style="margin-top: 8px;">
+                        <span class="gl-muted" style="font-size: 11px;">Related:</span>
+                        <%= for rel <- @related_entities do %>
+                          <button
+                            type="button"
+                            id={"related-entity-#{rel.entity_type}-#{rel.id}"}
+                            phx-click="select-lookup-entity"
+                            phx-value-type={rel.entity_type}
+                            phx-value-id={rel.id}
+                            class="gl-btn gl-btn-sm"
+                          >
+                            <%= rel.entity_type %>: <%= rel.label %> →
+                          </button>
+                        <% end %>
+                      </div>
+                    <% end %>
                   </div>
 
                   <div>
@@ -2146,6 +2456,149 @@ defmodule Greenlight.Web.DashboardLive do
           </div>
         <% end %>
       </main>
+
+      <%!-- Quick-Jump Fuzzy Search Palette (`/` or `⌘K`) --%>
+      <%= if @palette_open do %>
+        <div
+          id="gl-palette-modal"
+          class="gl-palette-backdrop"
+          phx-click="close-palette"
+        >
+          <div
+            class="gl-palette-box"
+            phx-click-away="close-palette"
+            onclick="event.stopPropagation()"
+          >
+            <form
+              id="gl-palette-form"
+              phx-change="palette-search"
+              phx-submit="palette-submit"
+              class="gl-palette-head"
+            >
+              <kbd class="gl-kbd">/</kbd>
+              <input
+                type="text"
+                id="gl-palette-input"
+                name="q"
+                value={@palette_query}
+                autofocus
+                autocomplete="off"
+                phx-debounce="100"
+                phx-keydown="palette-keydown"
+                placeholder={palette_placeholder(@entities)}
+                class="gl-palette-input"
+              />
+              <button
+                type="button"
+                id="close-palette-btn"
+                phx-click="close-palette"
+                class="gl-btn gl-btn-sm"
+              >
+                Esc
+              </button>
+            </form>
+
+            <div id="gl-palette-results" class="gl-palette-list">
+              <%= for {section_id, section_title, section_items} <- group_palette_sections(@palette_results, @entities) do %>
+                <div id={"palette-section-#{section_id}"} class="gl-palette-section">
+                  <%= section_title %>
+                </div>
+
+                <%= for {item, idx} <- section_items do %>
+                  <%= case item.kind do %>
+                    <% :flag -> %>
+                      <div
+                        id={"palette-flag-#{item.key}"}
+                        phx-click="palette-select"
+                        phx-value-kind="flag"
+                        phx-value-key={item.key}
+                        class={"gl-palette-row #{if idx == @palette_index, do: "is-highlighted", else: ""}"}
+                      >
+                        <div class="gl-flex" style="min-width: 0;">
+                          <span class="gl-badge gl-badge-on">Flag</span>
+                          <strong class="gl-mono">:<%= item.key %></strong>
+                          <span class={"gl-badge #{item.badge_class}"}><%= item.badge_label %></span>
+                        </div>
+                        <%= if item.description != "" do %>
+                          <span class="gl-muted" style="max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                            <%= item.description %>
+                          </span>
+                        <% end %>
+                      </div>
+
+                    <% :segment -> %>
+                      <div
+                        id={"palette-segment-#{item.key}"}
+                        phx-click="palette-select"
+                        phx-value-kind="segment"
+                        phx-value-key={item.key}
+                        class={"gl-palette-row #{if idx == @palette_index, do: "is-highlighted", else: ""}"}
+                      >
+                        <div class="gl-flex" style="min-width: 0;">
+                          <span class="gl-badge gl-badge-purple">Segment</span>
+                          <strong class="gl-mono">@<%= item.key %></strong>
+                          <span class="gl-muted"><%= item.name %></span>
+                        </div>
+                        <span class="gl-muted" style="font-size: 11px;">
+                          <%= item.member_count %> members · <%= item.rule_count %> rules
+                        </span>
+                      </div>
+
+                    <% :entity -> %>
+                      <div
+                        id={"palette-item-#{item.entity_type}-#{item.id}"}
+                        phx-click="palette-select"
+                        phx-value-type={item.entity_type}
+                        phx-value-id={item.id}
+                        class={"gl-palette-row #{if idx == @palette_index, do: "is-highlighted", else: ""}"}
+                      >
+                        <div class="gl-flex" style="min-width: 0;">
+                          <span class={"gl-badge #{if item.entity_type == "user", do: "gl-badge-info", else: "gl-badge-purple"}"}>
+                            <%= item.entity_singular %>
+                          </span>
+                          <strong style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                            <%= item.label %>
+                          </strong>
+                          <%= for badge <- item.badges do %>
+                            <span class="gl-badge"><%= badge %></span>
+                          <% end %>
+                        </div>
+
+                        <%= if @selected_flag do %>
+                          <div class="gl-flex" onclick="event.stopPropagation()">
+                            <button
+                              type="button"
+                              id={"palette-allow-#{item.entity_type}-#{item.id}"}
+                              phx-click="palette-quick-override"
+                              phx-value-type={item.entity_type}
+                              phx-value-id={item.id}
+                              phx-value-enabled="true"
+                              class="gl-btn gl-btn-sm gl-btn-allow"
+                              title={"Allow :#{@selected_flag.key}"}
+                            >
+                              Allow :<%= @selected_flag.key %>
+                            </button>
+                          </div>
+                        <% end %>
+                      </div>
+                  <% end %>
+                <% end %>
+              <% end %>
+
+              <%= if @palette_results == [] do %>
+                <div style="padding: 24px; text-align: center;" class="gl-muted">
+                  No matching results for "<%= @palette_query %>".
+                </div>
+              <% end %>
+            </div>
+
+            <div class="gl-palette-foot">
+              <span>↑↓ navigate · ↵ open</span>
+              <span>Esc to close</span>
+            </div>
+          </div>
+        </div>
+      <% end %>
     </div>
     """
   end
@@ -2153,6 +2606,146 @@ defmodule Greenlight.Web.DashboardLive do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp build_palette_results(socket, query) do
+    trimmed = String.trim(query)
+    q = String.downcase(trimmed)
+
+    flag_items =
+      socket.assigns.flags
+      |> rank_local_items(q, fn f -> {[f.key], [f.description || ""]} end, 6)
+      |> Enum.map(fn f ->
+        {badge_label, badge_class} = flag_status_badge(f)
+
+        %{
+          kind: :flag,
+          key: f.key,
+          description: f.description || "",
+          badge_label: badge_label,
+          badge_class: badge_class
+        }
+      end)
+
+    segment_items =
+      socket.assigns.segments
+      |> rank_local_items(q, fn s -> {[s.key, s.name || ""], [s.description || ""]} end, 6)
+      |> Enum.map(fn s ->
+        %{
+          kind: :segment,
+          key: s.key,
+          name: s.name || "",
+          description: s.description || "",
+          member_count: length(s.members),
+          rule_count: length(s.rules)
+        }
+      end)
+
+    entity_items =
+      if socket.assigns.entities != [] do
+        Greenlight.search_all_entities(trimmed, 8)
+        |> Enum.map(&Map.put(&1, :kind, :entity))
+      else
+        []
+      end
+
+    flag_items ++ segment_items ++ entity_items
+  end
+
+  defp rank_local_items(items, "", _fields_fn, limit), do: Enum.take(items, limit)
+
+  defp rank_local_items(items, q, fields_fn, limit) do
+    items
+    |> Enum.map(fn item ->
+      {primary_fields, desc_fields} = fields_fn.(item)
+
+      primary_score =
+        primary_fields
+        |> Enum.map(&Greenlight.Entity.fuzzy_score(q, String.downcase(&1)))
+        |> Enum.max(fn -> 0 end)
+
+      desc_score =
+        desc_fields
+        |> Enum.map(fn text ->
+          if String.contains?(String.downcase(text), q), do: 200, else: 0
+        end)
+        |> Enum.max(fn -> 0 end)
+
+      {max(primary_score, desc_score), item}
+    end)
+    |> Enum.filter(fn {score, _} -> score > 0 end)
+    |> Enum.sort_by(fn {score, _} -> -score end)
+    |> Enum.take(limit)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  defp group_palette_sections(results, entities) do
+    indexed = Enum.with_index(results)
+    flags = Enum.filter(indexed, fn {item, _} -> item.kind == :flag end)
+    segments = Enum.filter(indexed, fn {item, _} -> item.kind == :segment end)
+    entity_rows = Enum.filter(indexed, fn {item, _} -> item.kind == :entity end)
+
+    entities_heading =
+      case entities do
+        [] -> "Entities"
+        list -> Enum.map_join(list, " & ", & &1.title)
+      end
+
+    [
+      {"flags", "Flags", flags},
+      {"segments", "Segments", segments},
+      {"entities", entities_heading, entity_rows}
+    ]
+    |> Enum.reject(fn {_id, _title, list} -> list == [] end)
+  end
+
+  defp palette_placeholder([]), do: "Fuzzy search flags & segments..."
+
+  defp palette_placeholder(entities) do
+    names = Enum.map_join(entities, ", ", &String.downcase(&1.title))
+    "Fuzzy search flags, segments, #{names}..."
+  end
+
+  defp navigate_palette_item(socket, %{kind: :flag, key: key}) do
+    {:noreply,
+     socket
+     |> assign(:palette_open, false)
+     |> push_dashboard_patch(%{"tab" => "flags", "flag" => key})}
+  end
+
+  defp navigate_palette_item(socket, %{kind: :segment, key: key}) do
+    {:noreply,
+     socket
+     |> assign(:palette_open, false)
+     |> push_dashboard_patch(%{"tab" => "segments", "segment" => key})}
+  end
+
+  defp navigate_palette_item(socket, %{kind: :entity, entity_type: type, id: id}) do
+    {:noreply,
+     socket
+     |> assign(:palette_open, false)
+     |> assign(:lookup_search, "")
+     |> push_dashboard_patch(%{
+       "tab" => "entity",
+       "entity_type" => type,
+       "entity_id" => id
+     })}
+  end
+
+  defp push_dashboard_patch(socket, params) do
+    base = socket.assigns.base_path || "/"
+    clean = Enum.reject(params, fn {_k, v} -> v in [nil, ""] end)
+
+    url =
+      case clean do
+        [] -> base
+        list -> base <> "?" <> URI.encode_query(list)
+      end
+
+    push_patch(socket, to: url)
+  end
+
+  defp maybe_put(map, _key, val) when val in [nil, ""], do: map
+  defp maybe_put(map, key, val), do: Map.put(map, key, val)
 
   defp reload_all(socket) do
     flags = Greenlight.list_flags()
@@ -2189,9 +2782,10 @@ defmodule Greenlight.Web.DashboardLive do
     case socket.assigns.selected_entity do
       %{entity_type: type, id: id} ->
         case Greenlight.flags_for_entity(type, id) do
-          {:ok, %{entity: entity, flags: entity_flags}} ->
+          {:ok, %{entity: entity, related_entities: related, flags: entity_flags}} ->
             socket
             |> assign(:selected_entity, entity)
+            |> assign(:related_entities, related)
             |> assign(:entity_flags, entity_flags)
 
           _ ->

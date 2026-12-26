@@ -43,6 +43,20 @@ defmodule Greenlight.Web.Router do
     end
   end
 
+  @doc """
+  Mounts the Streamable HTTP MCP endpoint (`Greenlight.Web.MCPPlug`) at `path`.
+
+  ## Options
+
+    * `:permissions` - List of allowed tiers from `[:read, :overrides, :admin]` (default `[:read]`)
+    * `:actor` - Audit label stamped on `updated_by` for mutations (default `"mcp"`)
+  """
+  defmacro greenlight_mcp(path, opts \\ []) do
+    quote bind_quoted: [path: path, opts: opts] do
+      Phoenix.Router.forward(path, Greenlight.Web.MCPPlug, opts)
+    end
+  end
+
   @doc false
   def __session__(_conn, opts) do
     back_link =

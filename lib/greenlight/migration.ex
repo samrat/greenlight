@@ -23,7 +23,7 @@ defmodule Greenlight.Migration do
 
   use Ecto.Migration
 
-  @latest_version 2
+  @latest_version 3
 
   def up(opts \\ []) do
     version = Keyword.get(opts, :version, :all)
@@ -32,12 +32,16 @@ defmodule Greenlight.Migration do
       :all ->
         up_v1(opts)
         up_v2()
+        up_v3()
 
       1 ->
         up_v1(opts)
 
       2 ->
         up_v2()
+
+      3 ->
+        up_v3()
     end
   end
 
@@ -46,8 +50,12 @@ defmodule Greenlight.Migration do
 
     case version do
       :all ->
+        down_v3()
         down_v2()
         down_v1()
+
+      3 ->
+        down_v3()
 
       2 ->
         down_v2()
@@ -154,6 +162,26 @@ defmodule Greenlight.Migration do
     execute("""
     ALTER TABLE feature_flags
     ADD COLUMN IF NOT EXISTS segment_keys text[] NOT NULL DEFAULT '{}'
+    """)
+  end
+
+  defp up_v3 do
+    execute("""
+    ALTER TABLE feature_flags
+      ADD COLUMN IF NOT EXISTS eval_total bigint NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS eval_true_count bigint NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS eval_false_count bigint NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS last_evaluated_at timestamp(0) without time zone
+    """)
+  end
+
+  defp down_v3 do
+    execute("""
+    ALTER TABLE feature_flags
+      DROP COLUMN IF EXISTS last_evaluated_at,
+      DROP COLUMN IF EXISTS eval_false_count,
+      DROP COLUMN IF EXISTS eval_true_count,
+      DROP COLUMN IF EXISTS eval_total
     """)
   end
 

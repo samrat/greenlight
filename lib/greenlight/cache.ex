@@ -1,7 +1,7 @@
 defmodule Greenlight.Cache do
   @moduledoc """
   Local ETS read-through cache for `Greenlight` flags and segments, plus
-  ownership of the lock-free `Greenlight.Stats` ETS table.
+  ownership and periodic Postgres flushing of `Greenlight.Stats`.
   """
 
   use GenServer
@@ -63,7 +63,14 @@ defmodule Greenlight.Cache do
       Phoenix.PubSub.subscribe(pubsub, Config.topic())
     end
 
-    {:ok, %{}}
+    flush_ms = Config.stats_flush_interval_ms()
+
+    if is_integer(flush_ms) and flush_ms > 0 do
+      Process.flag(:trap_exit, true)
+      Process.send_after(self(), :flush_stats, flush_ms)
+    end
+
+    {:ok, %{flush_ms: flush_ms}}
   end
 
   @impl true
@@ -72,7 +79,33 @@ defmodule Greenlight.Cache do
     {:noreply, state}
   end
 
+  def handle_info(:flush_stats, %{flush_ms: flush_ms} = state) do
+    safe_flush()
+
+    if is_integer(flush_ms) and flush_ms > 0 do
+      Process.send_after(self(), :flush_stats, flush_ms)
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %{flush_ms: flush_ms}) when is_integer(flush_ms) and flush_ms > 0 do
+    safe_flush()
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  defp safe_flush do
+    try do
+      Stats.flush()
+    rescue
+      _ -> :ok
+    end
+  end
 
   defp lookup(cache_key, now) do
     try do

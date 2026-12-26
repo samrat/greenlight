@@ -1,12 +1,19 @@
 defmodule Greenlight.Stats do
   @moduledoc """
-  Lock-free ETS evaluation telemetry and stale-flag health diagnostics.
+  Lock-free ETS evaluation counters with periodic atomic delta flushing to
+  Postgres so evaluation stats persist across deploys and aggregate cleanly
+  across multiple nodes / Cloud Run instances.
 
-  Tracks per-flag `total`, `true_count`, `false_count`, and `last_evaluated_at`
-  using atomic `:ets.update_counter/4` (zero GenServer bottleneck and zero DB
-  writes on reads) and optionally emits `[:greenlight, :evaluate]` `:telemetry`
-  events whenever `:telemetry` is available.
+  Hot-path `record/3` never touches the database — it performs atomic
+  `:ets.update_counter/4` calls in microseconds and optionally emits
+  `[:greenlight, :evaluate]` `:telemetry` events.
   """
+
+  import Ecto.Query, warn: false
+
+  require Logger
+
+  alias Greenlight.{Config, Flag}
 
   @table :greenlight_stats
   @stale_global_days 14
@@ -24,7 +31,8 @@ defmodule Greenlight.Stats do
   end
 
   @doc """
-  Records a flag evaluation in ETS and emits `[:greenlight, :evaluate]` telemetry.
+  Records a flag evaluation in ETS (unflushed delta) and emits
+  `[:greenlight, :evaluate]` telemetry.
   """
   def record(flag_key, result, reason) when is_binary(flag_key) and is_boolean(result) do
     now = System.system_time(:second)
@@ -55,9 +63,9 @@ defmodule Greenlight.Stats do
   end
 
   @doc """
-  Returns live evaluation metrics for a single flag key.
+  Returns the unflushed local ETS delta for a single flag key.
   """
-  def get(flag_key) when is_binary(flag_key) do
+  def local_delta(flag_key) when is_binary(flag_key) do
     try do
       case :ets.lookup(@table, flag_key) do
         [{^flag_key, total, true_count, false_count, last_ts}] ->
@@ -72,9 +80,9 @@ defmodule Greenlight.Stats do
   end
 
   @doc """
-  Returns a map of `%{flag_key => stats}` for all tracked flags.
+  Returns a map of `%{flag_key => unflushed_delta}` for all keys in local ETS.
   """
-  def all do
+  def all_local_deltas do
     try do
       :ets.tab2list(@table)
       |> Map.new(fn {flag_key, total, true_count, false_count, last_ts} ->
@@ -86,7 +94,80 @@ defmodule Greenlight.Stats do
   end
 
   @doc """
-  Resets recorded stats for a single flag key or `:all`.
+  Merges persisted database totals from a `Greenlight.Flag` record with any
+  unflushed local ETS delta for real-time accuracy.
+  """
+  def merge(%Flag{} = flag, local_delta) do
+    db_total = flag.eval_total || 0
+    db_true = flag.eval_true_count || 0
+    db_false = flag.eval_false_count || 0
+    db_last = flag.last_evaluated_at
+
+    total = db_total + local_delta.total
+    true_count = db_true + local_delta.true_count
+    false_count = db_false + local_delta.false_count
+    last_dt = latest_datetime(db_last, local_delta.last_evaluated_at)
+
+    format_stats(total, true_count, false_count, last_dt)
+  end
+
+  @doc """
+  Returns merged (Postgres + local ETS delta) stats for a single flag key.
+  """
+  def get(flag_key) when is_binary(flag_key) do
+    delta = local_delta(flag_key)
+
+    case Config.repo().get_by(Flag, key: flag_key) do
+      %Flag{} = flag -> merge(flag, delta)
+      nil -> delta
+    end
+  end
+
+  @doc """
+  Atomically drains all unflushed ETS deltas and persists them into Postgres.
+  Registered flags get lazily inserted if not yet in `feature_flags`; unknown
+  non-existent keys are skipped so typo evaluations never pollute the DB.
+  """
+  def flush do
+    entries =
+      try do
+        :ets.tab2list(@table)
+      rescue
+        ArgumentError -> []
+      end
+      |> Enum.filter(fn {_key, total, _t, _f, _ts} -> total > 0 end)
+
+    if entries == [] do
+      {:ok, 0}
+    else
+      known_by_key = Config.known_flags_by_key()
+      repo = Config.repo()
+
+      flushed_count =
+        Enum.reduce(entries, 0, fn {flag_key, d_total, d_true, d_false, last_ts}, acc ->
+          # Atomically subtract the exact snapshotted deltas before DB write
+          # so concurrent evaluations during flush are never lost.
+          drain_ets_delta(flag_key, d_total, d_true, d_false)
+          last_dt = if is_integer(last_ts) and last_ts > 0, do: DateTime.from_unix!(last_ts), else: nil
+
+          case persist_delta(repo, flag_key, d_total, d_true, d_false, last_dt, known_by_key) do
+            :ok ->
+              acc + 1
+
+            {:error, reason} ->
+              # Put the drained deltas back on transient DB failure
+              restore_ets_delta(flag_key, d_total, d_true, d_false)
+              Logger.warning("Greenlight.Stats flush failed for #{flag_key}: #{inspect(reason)}")
+              acc
+          end
+        end)
+
+      {:ok, flushed_count}
+    end
+  end
+
+  @doc """
+  Resets both local ETS deltas and persisted Postgres stats for `flag_key` or `:all`.
   """
   def reset(:all) do
     try do
@@ -94,6 +175,11 @@ defmodule Greenlight.Stats do
     rescue
       ArgumentError -> :ok
     end
+
+    from(f in Flag)
+    |> Config.repo().update_all(
+      set: [eval_total: 0, eval_true_count: 0, eval_false_count: 0, last_evaluated_at: nil]
+    )
 
     :ok
   end
@@ -105,16 +191,16 @@ defmodule Greenlight.Stats do
       ArgumentError -> :ok
     end
 
+    from(f in Flag, where: f.key == ^flag_key)
+    |> Config.repo().update_all(
+      set: [eval_total: 0, eval_true_count: 0, eval_false_count: 0, last_evaluated_at: nil]
+    )
+
     :ok
   end
 
   @doc """
-  Classifies a flag's lifecycle health from its config + live eval stats:
-
-    * `:ready_to_cleanup` — globally ON with no overrides, updated >14 days ago
-      (or 100% true across >=20 evals while globally ON)
-    * `:active` — evaluated at least once since boot
-    * `:unused` — 0 evaluations recorded since boot
+  Classifies a flag's lifecycle health from its config + merged eval stats.
   """
   def classify_health(flag, stats, now \\ DateTime.utc_now()) do
     globally_unconditional? =
@@ -141,24 +227,108 @@ defmodule Greenlight.Stats do
     end
   end
 
-  defp format_stats(total, true_count, false_count, last_ts) do
+  # ---------------------------------------------------------------------------
+  # Private Helpers
+  # ---------------------------------------------------------------------------
+
+  defp persist_delta(repo, flag_key, d_total, d_true, d_false, last_dt, known_by_key) do
+    try do
+      {updated_count, _} = increment_db_row(repo, flag_key, d_total, d_true, d_false, last_dt)
+
+      cond do
+        updated_count > 0 ->
+          :ok
+
+        Map.has_key?(known_by_key, flag_key) ->
+          # Registered flag not persisted yet — create row, then apply delta
+          case Greenlight.ensure_flag(flag_key) do
+            {:ok, _} ->
+              increment_db_row(repo, flag_key, d_total, d_true, d_false, last_dt)
+              :ok
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+
+        true ->
+          # Unknown/unregistered key with no DB row — discard cleanly
+          :ok
+      end
+    rescue
+      e -> {:error, e}
+    end
+  end
+
+  defp increment_db_row(repo, flag_key, d_total, d_true, d_false, last_dt) do
+    from(f in Flag,
+      where: f.key == ^flag_key,
+      update: [
+        inc: [
+          eval_total: ^d_total,
+          eval_true_count: ^d_true,
+          eval_false_count: ^d_false
+        ],
+        set: [
+          last_evaluated_at:
+            fragment(
+              "GREATEST(COALESCE(?, ?), COALESCE(?, ?))",
+              f.last_evaluated_at,
+              ^last_dt,
+              ^last_dt,
+              f.last_evaluated_at
+            )
+        ]
+      ]
+    )
+    |> repo.update_all([])
+  end
+
+  defp drain_ets_delta(flag_key, d_total, d_true, d_false) do
+    try do
+      :ets.update_counter(@table, flag_key, [{2, -d_total}, {3, -d_true}, {4, -d_false}])
+    rescue
+      ArgumentError -> :ok
+    end
+  end
+
+  defp restore_ets_delta(flag_key, d_total, d_true, d_false) do
+    try do
+      :ets.update_counter(@table, flag_key, [{2, d_total}, {3, d_true}, {4, d_false}])
+    rescue
+      ArgumentError -> :ok
+    end
+  end
+
+  defp latest_datetime(nil, dt), do: dt
+  defp latest_datetime(dt, nil), do: dt
+
+  defp latest_datetime(%DateTime{} = a, %DateTime{} = b) do
+    if DateTime.compare(a, b) == :lt, do: b, else: a
+  end
+
+  defp format_stats(total, true_count, false_count, last_ts_or_dt) do
+    safe_total = max(total, 0)
+    safe_true = max(true_count, 0)
+    safe_false = max(false_count, 0)
+
     true_pct =
-      if total > 0 do
-        round(true_count * 100 / total)
+      if safe_total > 0 do
+        round(safe_true * 100 / safe_total)
       else
         0
       end
 
     last_dt =
-      case last_ts do
+      case last_ts_or_dt do
+        %DateTime{} = dt -> dt
         ts when is_integer(ts) and ts > 0 -> DateTime.from_unix!(ts)
         _ -> nil
       end
 
     %{
-      total: total,
-      true_count: true_count,
-      false_count: false_count,
+      total: safe_total,
+      true_count: safe_true,
+      false_count: safe_false,
       true_pct: true_pct,
       last_evaluated_at: last_dt
     }

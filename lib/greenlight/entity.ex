@@ -62,11 +62,63 @@ defmodule Greenlight.Entity do
         |> Enum.map(&normalize_summary(type, &1))
 
       %{mode: :schema} = spec ->
-        search_schema(spec, query, limit)
+        search_schema(spec, query, limit, false)
     end
   end
 
-  defp search_schema(spec, query, limit) do
+  @doc """
+  Fuzzy-searches a single entity type using subsequence matching (`"alce"`
+  matches `"alice@example.com"`) and ranks results by match tightness.
+  """
+  def fuzzy_search(entity_type, query \\ "", limit \\ 10) do
+    trimmed = query |> to_string() |> String.trim()
+
+    case Config.entity_by_type(entity_type) do
+      nil ->
+        []
+
+      %{mode: :module, module: mod, type: type} ->
+        raw =
+          case mod.search(trimmed, max(limit * 2, 10)) do
+            [] when trimmed != "" -> mod.search("", 50)
+            list -> list
+          end
+
+        raw
+        |> Enum.map(&normalize_summary(type, &1))
+        |> rank_fuzzy(trimmed, limit)
+
+      %{mode: :schema} = spec ->
+        spec
+        |> search_schema(trimmed, max(limit * 4, 24), true)
+        |> rank_fuzzy(trimmed, limit)
+    end
+  end
+
+  @doc """
+  Fuzzy-searches across all configured entities simultaneously and returns a
+  single ranked list of summaries (each tagged with `:entity_singular`).
+  """
+  def search_all(query \\ "", limit \\ 12) do
+    trimmed = query |> to_string() |> String.trim()
+    entities = Config.entities()
+
+    per_type =
+      case length(entities) do
+        0 -> 0
+        n -> max(div(limit, n) + 3, 6)
+      end
+
+    entities
+    |> Enum.flat_map(fn entity ->
+      entity.type
+      |> fuzzy_search(trimmed, per_type)
+      |> Enum.map(&Map.put(&1, :entity_singular, entity.singular))
+    end)
+    |> rank_fuzzy(trimmed, limit)
+  end
+
+  defp search_schema(spec, query, limit, fuzzy?) do
     repo = Config.repo()
     trimmed = query |> to_string() |> String.trim()
 
@@ -78,7 +130,7 @@ defmodule Greenlight.Entity do
       if trimmed == "" do
         base
       else
-        where_dyn = build_search_dynamic(spec, trimmed)
+        where_dyn = build_search_dynamic(spec, trimmed, fuzzy?)
         from(r in base, where: ^where_dyn)
       end
 
@@ -87,8 +139,13 @@ defmodule Greenlight.Entity do
     |> Enum.map(&format_schema_summary(spec, &1))
   end
 
-  defp build_search_dynamic(spec, trimmed) do
-    pattern = "%#{escape_like(trimmed)}%"
+  defp build_search_dynamic(spec, trimmed, fuzzy?) do
+    pattern =
+      if fuzzy? do
+        fuzzy_like_pattern(trimmed)
+      else
+        "%#{escape_like(trimmed)}%"
+      end
 
     text_dyn =
       Enum.reduce(spec.search, nil, fn field, acc ->
@@ -108,6 +165,71 @@ defmodule Greenlight.Entity do
       {nil, d} -> d
       {d1, d2} -> dynamic([r], ^d1 or ^d2)
     end
+  end
+
+  defp fuzzy_like_pattern(trimmed) do
+    trimmed
+    |> String.replace(~r/\s+/, "")
+    |> String.graphemes()
+    |> Enum.take(24)
+    |> Enum.map(&escape_like/1)
+    |> Enum.join("%")
+    |> then(&"%#{&1}%")
+  end
+
+  defp rank_fuzzy(items, "", limit), do: Enum.take(items, limit)
+
+  defp rank_fuzzy(items, query, limit) do
+    q = String.downcase(query)
+
+    items
+    |> Enum.map(fn item ->
+      label_score = fuzzy_score(q, String.downcase(item.label || ""))
+      id_score = if String.downcase(item.id || "") == q, do: 1_000, else: 0
+      {max(label_score, id_score), item}
+    end)
+    |> Enum.filter(fn {score, _} -> score > 0 end)
+    |> Enum.sort_by(fn {score, item} -> {-score, String.downcase(item.label || "")} end)
+    |> Enum.take(limit)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  @doc false
+  def fuzzy_score("", _text), do: 1
+
+  def fuzzy_score(query, text) when is_binary(query) and is_binary(text) do
+    cond do
+      text == query ->
+        1_000
+
+      String.starts_with?(text, query) ->
+        600 - min(String.length(text) - String.length(query), 100)
+
+      true ->
+        case :binary.match(text, query) do
+          {pos, _len} ->
+            350 - min(pos * 2, 150)
+
+          :nomatch ->
+            subsequence_score(String.graphemes(query), String.graphemes(text), 0, nil, 0)
+        end
+    end
+  end
+
+  defp subsequence_score([], _text, _idx, first, last) when is_integer(first) do
+    span = max(last - first, 0)
+    max(10, 180 - span * 3 - first)
+  end
+
+  defp subsequence_score([], _text, _idx, _first, _last), do: 0
+  defp subsequence_score(_q, [], _idx, _first, _last), do: 0
+
+  defp subsequence_score([qc | qrest], [tc | trest], idx, first, _last) when qc == tc do
+    subsequence_score(qrest, trest, idx + 1, first || idx, idx)
+  end
+
+  defp subsequence_score(q, [_tc | trest], idx, first, last) do
+    subsequence_score(q, trest, idx + 1, first, last)
   end
 
   defp apply_order_by(query, []), do: query
@@ -289,6 +411,34 @@ defmodule Greenlight.Entity do
             val -> [{ctx_key, val}]
           end
         end)
+
+      _ ->
+        []
+    end
+  end
+
+  @doc """
+  Preloads and summarizes associated configured entities for `record`
+  (e.g. a User's `default_team` and `teams`, or a Team's `users`).
+  """
+  def related_entities(entity_type, record) do
+    case Config.entity_by_type(entity_type) do
+      %{mode: :schema, related_assocs: assocs} when is_list(assocs) and assocs != [] ->
+        assoc_names = Enum.map(assocs, &elem(&1, 0))
+        loaded = Config.repo().preload(record, assoc_names)
+
+        assocs
+        |> Enum.flat_map(fn {assoc_name, target_type} ->
+          loaded
+          |> Map.get(assoc_name)
+          |> List.wrap()
+          |> Enum.reject(&is_nil/1)
+          |> Enum.map(fn related_rec ->
+            summarize(target_type, related_rec)
+            |> Map.put(:relation, Atom.to_string(assoc_name))
+          end)
+        end)
+        |> Enum.uniq_by(fn r -> {r.entity_type, r.id} end)
 
       _ ->
         []

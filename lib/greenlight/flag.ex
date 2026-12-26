@@ -23,6 +23,10 @@ defmodule Greenlight.Flag do
     field :rollout_by, :string, default: ""
     field :rules, {:array, :map}, default: []
     field :segment_keys, {:array, :string}, default: []
+    field :eval_total, :integer, default: 0
+    field :eval_true_count, :integer, default: 0
+    field :eval_false_count, :integer, default: 0
+    field :last_evaluated_at, :utc_datetime
 
     has_many :overrides, Greenlight.Override, foreign_key: :flag_id
 
