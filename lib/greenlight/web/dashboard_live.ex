@@ -68,12 +68,15 @@ defmodule Greenlight.Web.DashboardLive do
 
     title = Map.get(session, "greenlight_title", "Greenlight")
     back_link = Map.get(session, "greenlight_back_link")
+    actor_resolver = Map.get(session, "greenlight_actor")
+    mcp_tokens = Greenlight.list_mcp_tokens()
 
     socket =
       socket
       |> assign(:page_title, "#{title} · Feature Flags")
       |> assign(:title, title)
       |> assign(:back_link, back_link)
+      |> assign(:actor_resolver, actor_resolver)
       |> assign(:base_path, nil)
       |> assign(:entities, entities)
       |> assign(:view_mode, "flags")
@@ -136,13 +139,20 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:palette_index, 0)
       # MCP Agent Leases modal
       |> assign(:mcp_modal_open, false)
-      |> assign(:mcp_tokens, [])
+      |> assign(:mcp_tokens, mcp_tokens)
+      |> assign(:mcp_highlight_id, nil)
       |> assign(:mcp_minted_token, nil)
       |> assign(:mcp_form_label, "")
       |> assign(:mcp_form_scope, "all")
       |> assign(:mcp_form_access, "write")
+      |> assign(:mcp_form_tools, "all")
+      |> assign(:mcp_form_allow_entity_search, true)
       |> assign(:mcp_form_ttl, "60")
       |> assign(:mcp_form_error, nil)
+      # Flag payloads & audit history
+      |> assign(:payload_draft, "")
+      |> assign(:payload_error, nil)
+      |> assign(:audit_logs, [])
       |> sync_selected_assigns()
       |> recompute_simulation()
 
@@ -167,9 +177,20 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:show_new_segment_form, false)
       |> assign(:palette_open, false)
       |> apply_url_params(view_mode, params)
+      |> maybe_open_approval_modal(params)
 
     {:noreply, socket}
   end
+
+  defp maybe_open_approval_modal(socket, %{"approve" => req_id})
+       when is_binary(req_id) and req_id != "" do
+    socket
+    |> assign(:mcp_modal_open, true)
+    |> assign(:mcp_highlight_id, req_id)
+    |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+  end
+
+  defp maybe_open_approval_modal(socket, _params), do: socket
 
   defp apply_url_params(socket, "flags", params) do
     flag_key =
@@ -185,7 +206,7 @@ defmodule Greenlight.Web.DashboardLive do
 
     subtab =
       case Map.get(params, "section") do
-        sec when sec in ~w(targeting rules test) -> sec
+        sec when sec in ~w(targeting rules payload history test) -> sec
         _ -> "targeting"
       end
 
@@ -194,6 +215,7 @@ defmodule Greenlight.Web.DashboardLive do
     |> assign(:flag_subtab, subtab)
     |> assign(:editing_description, false)
     |> assign(:rule_error, nil)
+    |> assign(:payload_error, nil)
     |> sync_selected_assigns()
     |> recompute_simulation()
   end
@@ -317,13 +339,19 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("close-mcp-modal", _params, socket) do
-    {:noreply, socket |> assign(:mcp_modal_open, false) |> assign(:mcp_minted_token, nil)}
+    {:noreply,
+     socket
+     |> assign(:mcp_modal_open, false)
+     |> assign(:mcp_highlight_id, nil)
+     |> assign(:mcp_minted_token, nil)}
   end
 
   def handle_event("mint-mcp-token", params, socket) do
     label = String.trim(Map.get(params, "label", ""))
     scope = Map.get(params, "scope", "all")
     access = Map.get(params, "access", "write")
+    tools_preset = Map.get(params, "tools_preset", "all")
+    allow_entity_search = Map.get(params, "allow_entity_search") == "true"
     ttl = Map.get(params, "ttl_minutes", "60")
 
     perms =
@@ -335,10 +363,19 @@ defmodule Greenlight.Web.DashboardLive do
 
     allowed_flags = if scope in ["", "all"], do: [], else: [scope]
 
+    allowed_tools =
+      case tools_preset do
+        "rollout_only" -> ["set_rollout", "rollback_flag"]
+        "overrides_only" -> ["set_override", "delete_override"]
+        _ -> []
+      end
+
     attrs = %{
       label: if(label == "", do: "Agent Lease", else: label),
       permissions: perms,
       allowed_flags: allowed_flags,
+      allowed_tools: allowed_tools,
+      allow_entity_search: allow_entity_search,
       ttl_minutes: ttl,
       created_by: current_actor_label(socket)
     }
@@ -354,6 +391,20 @@ defmodule Greenlight.Web.DashboardLive do
 
       {:error, cs} ->
         {:noreply, assign(socket, :mcp_form_error, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event("approve-mcp-token", %{"id" => id}, socket) do
+    case Greenlight.approve_mcp_token(id, actor: current_actor_label(socket)) do
+      {:ok, approved} ->
+        {:noreply,
+         socket
+         |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+         |> assign(:mcp_highlight_id, nil)
+         |> set_notice(:success, "Approved MCP session elevation: #{approved.label}")}
+
+      {:error, reason} ->
+        {:noreply, set_notice(socket, :danger, "Could not approve request (#{reason}).")}
     end
   end
 
@@ -449,12 +500,127 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("switch-flag-subtab", %{"section" => section}, socket)
-      when section in ~w(targeting rules test) do
+      when section in ~w(targeting rules payload history test) do
     params =
       %{"tab" => "flags", "section" => section}
       |> maybe_put("flag", socket.assigns.selected_key)
 
     {:noreply, push_dashboard_patch(socket, params)}
+  end
+
+  def handle_event("save-payload", %{"payload_json" => raw}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        trimmed = String.trim(raw || "")
+
+        case parse_optional_json(trimmed) do
+          {:ok, value} ->
+            case Greenlight.set_payload(key, value, actor: current_actor_label(socket)) do
+              {:ok, _} ->
+                msg =
+                  if is_nil(value),
+                    do: "Cleared default payload for :#{key}",
+                    else: "Saved default payload for :#{key}"
+
+                {:noreply,
+                 socket
+                 |> assign(:payload_error, nil)
+                 |> reload_all()
+                 |> set_notice(:success, msg)}
+
+              {:error, cs} ->
+                {:noreply, assign(socket, :payload_error, format_changeset_error(cs))}
+            end
+
+          {:error, msg} ->
+            {:noreply,
+             socket
+             |> assign(:payload_draft, raw || "")
+             |> assign(:payload_error, msg)}
+        end
+    end
+  end
+
+  def handle_event("clear-payload", _params, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.set_payload(key, nil, actor: current_actor_label(socket)) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> assign(:payload_error, nil)
+             |> reload_all()
+             |> set_notice(:success, "Cleared default payload for :#{key}")}
+
+          {:error, cs} ->
+            {:noreply, assign(socket, :payload_error, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event(
+        "save-override-payload",
+        %{
+          "entity_type" => type,
+          "entity_id" => id,
+          "enabled" => enabled_str,
+          "payload_json" => raw
+        },
+        socket
+      ) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        trimmed = String.trim(raw || "")
+        enabled = enabled_str == "true"
+
+        case parse_optional_json(trimmed) do
+          {:ok, value} ->
+            actor = current_actor_label(socket)
+
+            case Greenlight.set_override(key, type, id, enabled,
+                   payload: value,
+                   actor: actor,
+                   updated_by: actor
+                 ) do
+              {:ok, _} ->
+                {:noreply,
+                 socket
+                 |> reload_all()
+                 |> set_notice(:success, "Updated payload override for #{type}")}
+
+              {:error, cs} ->
+                {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+            end
+
+          {:error, msg} ->
+            {:noreply, set_notice(socket, :danger, msg)}
+        end
+    end
+  end
+
+  def handle_event("rollback-audit", %{"id" => id}, socket) do
+    case Greenlight.rollback_flag(id, actor: current_actor_label(socket)) do
+      {:ok, restored} ->
+        {:noreply,
+         socket
+         |> reload_all()
+         |> set_notice(:success, "Rolled back :#{restored.key}")}
+
+      {:error, :no_before_state} ->
+        {:noreply, set_notice(socket, :danger, "Cannot roll back initial creation entry.")}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not roll back change.")}
+    end
   end
 
   def handle_event("toggle-edit-description", _params, socket) do
@@ -478,7 +644,10 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("create-flag", %{"key" => key, "description" => desc}, socket) do
-    case Greenlight.create_flag(%{key: key, description: desc, enabled: false}) do
+    case Greenlight.create_flag(
+           %{key: key, description: desc, enabled: false},
+           actor: current_actor_label(socket)
+         ) do
       {:ok, flag} ->
         {:noreply,
          socket
@@ -503,7 +672,7 @@ defmodule Greenlight.Web.DashboardLive do
     flag = Enum.find(socket.assigns.flags, &(&1.key == key))
     next_val = not (flag != nil and flag.enabled)
 
-    case Greenlight.set_global(key, next_val) do
+    case Greenlight.set_global(key, next_val, actor: current_actor_label(socket)) do
       {:ok, _} ->
         label = if next_val, do: "enabled globally", else: "disabled globally"
         {:noreply, socket |> reload_all() |> set_notice(:success, ":#{key} #{label}")}
@@ -519,7 +688,7 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.update_flag(key, %{description: desc}) do
+        case Greenlight.update_flag(key, %{description: desc}, actor: current_actor_label(socket)) do
           {:ok, _} ->
             {:noreply,
              socket
@@ -537,7 +706,7 @@ defmodule Greenlight.Web.DashboardLive do
     if Greenlight.known_flag?(key) do
       {:noreply, set_notice(socket, :danger, "Registered code flags cannot be deleted.")}
     else
-      case Greenlight.delete_flag(key) do
+      case Greenlight.delete_flag(key, actor: current_actor_label(socket)) do
         {:ok, _} ->
           flags = Greenlight.list_flags()
 
@@ -569,7 +738,7 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.attach_segment(key, seg_key) do
+        case Greenlight.attach_segment(key, seg_key, actor: current_actor_label(socket)) do
           {:ok, _} ->
             {:noreply,
              socket
@@ -588,7 +757,7 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.detach_segment(key, seg_key) do
+        case Greenlight.detach_segment(key, seg_key, actor: current_actor_label(socket)) do
           {:ok, _} ->
             {:noreply,
              socket
@@ -820,7 +989,11 @@ defmodule Greenlight.Web.DashboardLive do
     note = Map.get(params, "note") || socket.assigns.override_note
     actor = current_actor_label(socket)
 
-    case Greenlight.set_override(key, type, id, enabled, note: note, updated_by: actor) do
+    case Greenlight.set_override(key, type, id, enabled,
+           note: note,
+           updated_by: actor,
+           actor: actor
+         ) do
       {:ok, _} ->
         action = if enabled, do: "Allowed", else: "Denied"
 
@@ -843,7 +1016,7 @@ defmodule Greenlight.Web.DashboardLive do
         socket
       ) do
     key = Map.get(params, "flag_key") || socket.assigns.selected_key
-    {:ok, _} = Greenlight.delete_override(key, type, id)
+    {:ok, _} = Greenlight.delete_override(key, type, id, actor: current_actor_label(socket))
 
     {:noreply,
      socket
@@ -866,7 +1039,9 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.add_rule(key, %{field: field, op: op, value: value}) do
+        case Greenlight.add_rule(key, %{field: field, op: op, value: value},
+               actor: current_actor_label(socket)
+             ) do
           {:ok, _} ->
             {:noreply,
              socket
@@ -887,7 +1062,7 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.remove_rule(key, rule_id) do
+        case Greenlight.remove_rule(key, rule_id, actor: current_actor_label(socket)) do
           {:ok, _} ->
             {:noreply, socket |> reload_all() |> set_notice(:success, "Removed targeting rule")}
 
@@ -913,7 +1088,11 @@ defmodule Greenlight.Web.DashboardLive do
             :error -> 0
           end
 
-        case Greenlight.update_flag(key, %{rollout_percentage: pct, rollout_by: by}) do
+        case Greenlight.update_flag(
+               key,
+               %{rollout_percentage: pct, rollout_by: by},
+               actor: current_actor_label(socket)
+             ) do
           {:ok, _} ->
             {:noreply,
              socket
@@ -1205,6 +1384,19 @@ defmodule Greenlight.Web.DashboardLive do
         }
         #gl-root .gl-sim-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
         #gl-root .gl-sim-off { background: var(--gl-subtle); color: var(--gl-muted); }
+        #gl-root .gl-textarea {
+          width: 100%; border: 1px solid var(--gl-border-strong); background: var(--gl-bg);
+          color: var(--gl-text); border-radius: 8px; padding: 10px 12px; font-size: 12px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          line-height: 1.5; resize: vertical; outline: none;
+        }
+        #gl-root .gl-textarea:focus { border-color: var(--gl-accent); }
+        #gl-root .gl-pre {
+          margin: 8px 0 0 0; padding: 9px 11px; border-radius: 7px;
+          background: var(--gl-card); border: 1px solid var(--gl-border);
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: var(--gl-text);
+        }
         #gl-root .gl-subtabs {
           display: flex; align-items: center; gap: 4px; margin-bottom: 14px;
           border-bottom: 1px solid var(--gl-border); padding-bottom: 8px;
@@ -1320,7 +1512,7 @@ defmodule Greenlight.Web.DashboardLive do
             }
 
             var isSlash = e.key === "/" && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey;
-            var isCmdK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
+            var isCmdK = e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "k";
 
             if ((isSlash || isCmdK) && !modal) {
               var openBtn = document.getElementById("open-palette-btn");
@@ -1358,14 +1550,18 @@ defmodule Greenlight.Web.DashboardLive do
               <kbd class="gl-kbd">/</kbd>
             </button>
 
+            <% pending_mcp_count = Enum.count(@mcp_tokens, &(&1.status == :pending)) %>
             <button
               type="button"
               id="open-mcp-btn"
               phx-click="open-mcp-modal"
               class="gl-btn"
-              title="Mint time-bounded, flag-scoped MCP agent leases"
+              title="Mint time-bounded, flag-scoped MCP agent leases or approve pending elevation requests"
             >
-              MCP Leases
+              <span>MCP Leases</span>
+              <%= if pending_mcp_count > 0 do %>
+                <span id="mcp-pending-badge" class="gl-badge gl-badge-warn"><%= pending_mcp_count %></span>
+              <% end %>
             </button>
 
             <div id="flags-view-switcher" class="gl-seg">
@@ -1743,6 +1939,32 @@ defmodule Greenlight.Web.DashboardLive do
 
                     <button
                       type="button"
+                      id="flag-subtab-payload"
+                      phx-click="switch-flag-subtab"
+                      phx-value-section="payload"
+                      class={"gl-subtab #{if @flag_subtab == "payload", do: "is-active", else: ""}"}
+                    >
+                      <span>Payload</span>
+                      <%= if not is_nil(@selected_flag.payload) or Enum.any?(@selected_flag.overrides, &(not is_nil(&1.payload))) do %>
+                        <span class="gl-badge gl-badge-info">JSON</span>
+                      <% end %>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="flag-subtab-history"
+                      phx-click="switch-flag-subtab"
+                      phx-value-section="history"
+                      class={"gl-subtab #{if @flag_subtab == "history", do: "is-active", else: ""}"}
+                    >
+                      <span>History</span>
+                      <%= if @audit_logs != [] do %>
+                        <span class="gl-badge"><%= length(@audit_logs) %></span>
+                      <% end %>
+                    </button>
+
+                    <button
+                      type="button"
                       id="flag-subtab-test"
                       phx-click="switch-flag-subtab"
                       phx-value-section="test"
@@ -1886,6 +2108,11 @@ defmodule Greenlight.Web.DashboardLive do
                                   </span>
                                   <strong><%= o.entity.label %></strong>
                                   <span class="gl-badge"><%= o.entity_type %></span>
+                                  <%= if not is_nil(o.payload) do %>
+                                    <span class="gl-badge gl-badge-info gl-mono" title={Jason.encode!(o.payload)}>
+                                      payload
+                                    </span>
+                                  <% end %>
                                 </div>
                                 <%= if o.note || o.updated_by do %>
                                   <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
@@ -2097,7 +2324,142 @@ defmodule Greenlight.Web.DashboardLive do
                     </div>
                   <% end %>
 
-                  <%!-- ==================== SUB-TAB 3: TEST SIMULATOR ==================== --%>
+                  <%!-- ==================== SUB-TAB 3: PAYLOAD ==================== --%>
+                  <%= if @flag_subtab == "payload" do %>
+                    <div id="payload-card" class="gl-card">
+                      <div class="gl-row" style="margin-bottom: 6px;">
+                        <h3 class="gl-card-title" style="margin: 0;">Default Flag Payload (JSON)</h3>
+                        <%= if not is_nil(@selected_flag.payload) do %>
+                          <button
+                            type="button"
+                            id="clear-payload-btn"
+                            phx-click="clear-payload"
+                            class="gl-btn gl-btn-sm gl-btn-deny"
+                          >
+                            Clear
+                          </button>
+                        <% end %>
+                      </div>
+                      <div class="gl-muted" style="margin-bottom: 12px;">
+                        Returned by <code class="gl-mono">Greenlight.payload(:<%= @selected_flag.key %>, ...)</code> whenever this flag evaluates to <code class="gl-mono">true</code>. Leave empty for pure boolean flags.
+                      </div>
+
+                      <form id="payload-form" phx-submit="save-payload" class="gl-stack">
+                        <textarea
+                          id="payload-json-input"
+                          name="payload_json"
+                          rows="5"
+                          placeholder={~s({"variant": "v2", "max_items": 20})}
+                          class="gl-textarea"
+                        ><%= @payload_draft %></textarea>
+
+                        <%= if @payload_error do %>
+                          <p id="payload-error" style="color: var(--gl-danger-text); margin: 0; font-size: 12px;">
+                            <%= @payload_error %>
+                          </p>
+                        <% end %>
+
+                        <div class="gl-flex">
+                          <button type="submit" class="gl-btn gl-btn-primary">Save Payload</button>
+                        </div>
+                      </form>
+                    </div>
+
+                    <%= if @selected_flag.overrides != [] do %>
+                      <div id="override-payloads-card" class="gl-card">
+                        <h3 class="gl-card-title">Per-Entity Payload Overrides</h3>
+                        <div class="gl-muted" style="margin-bottom: 12px;">
+                          Optional JSON payload for specific Allowed targets (takes precedence over the default payload).
+                        </div>
+
+                        <div class="gl-stack">
+                          <%= for o <- Enum.filter(@selected_flag.overrides, & &1.enabled) do %>
+                            <form
+                              id={"override-payload-form-#{o.entity_type}-#{o.entity_id}"}
+                              phx-submit="save-override-payload"
+                              class="gl-form-grid"
+                              style="grid-template-columns: 1.2fr 2.5fr auto; align-items: center;"
+                            >
+                              <input type="hidden" name="entity_type" value={o.entity_type} />
+                              <input type="hidden" name="entity_id" value={o.entity_id} />
+                              <input type="hidden" name="enabled" value="true" />
+                              <div class="gl-flex" style="min-width: 0;">
+                                <span class="gl-badge"><%= o.entity_type %></span>
+                                <strong style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                  <%= o.entity.label %>
+                                </strong>
+                              </div>
+                              <input
+                                type="text"
+                                name="payload_json"
+                                value={if is_nil(o.payload), do: "", else: Jason.encode!(o.payload)}
+                                placeholder="Inherits default payload (enter JSON to override)"
+                                class="gl-input gl-mono"
+                              />
+                              <button type="submit" class="gl-btn gl-btn-sm">Save</button>
+                            </form>
+                          <% end %>
+                        </div>
+                      </div>
+                    <% end %>
+                  <% end %>
+
+                  <%!-- ==================== SUB-TAB 4: AUDIT HISTORY & ROLLBACK ==================== --%>
+                  <%= if @flag_subtab == "history" do %>
+                    <div id="history-card" class="gl-card">
+                      <h3 class="gl-card-title">Audit Log &amp; 1-Click Rollback</h3>
+                      <div class="gl-muted" style="margin-bottom: 12px;">
+                        Every UI, Elixir API, and MCP change is snapshotted. Click Rollback to restore the exact prior state (including rollout, payload, rules, segments, and overrides).
+                      </div>
+
+                      <%= if @audit_logs == [] do %>
+                        <div class="gl-empty">No changes recorded yet for :<%= @selected_flag.key %>.</div>
+                      <% else %>
+                        <div id="audit-logs-list" class="gl-list">
+                          <%= for entry <- @audit_logs do %>
+                            <div id={"audit-log-#{entry.id}"} class="gl-list-row" style="align-items: flex-start;">
+                              <div style="min-width: 0; flex: 1;">
+                                <div class="gl-flex">
+                                  <span class={"gl-badge #{audit_action_class(entry.action)}"}>
+                                    <%= entry.action %>
+                                  </span>
+                                  <strong><%= entry.summary %></strong>
+                                </div>
+
+                                <%= if entry.diff != [] do %>
+                                  <div class="gl-flex" style="margin-top: 5px;">
+                                    <%= for line <- entry.diff do %>
+                                      <span class="gl-badge gl-mono" style="font-size: 10.5px;"><%= line %></span>
+                                    <% end %>
+                                  </div>
+                                <% end %>
+
+                                <div class="gl-muted" style="font-size: 11px; margin-top: 4px;">
+                                  by <strong style="color: var(--gl-text);"><%= entry.actor %></strong>
+                                  · <%= format_relative_time(entry.inserted_at) %>
+                                </div>
+                              </div>
+
+                              <%= if entry.can_rollback? do %>
+                                <button
+                                  type="button"
+                                  id={"rollback-audit-#{entry.id}"}
+                                  phx-click="rollback-audit"
+                                  phx-value-id={entry.id}
+                                  class="gl-btn gl-btn-sm"
+                                  title="Restore flag to state immediately before this change"
+                                >
+                                  Rollback
+                                </button>
+                              <% end %>
+                            </div>
+                          <% end %>
+                        </div>
+                      <% end %>
+                    </div>
+                  <% end %>
+
+                  <%!-- ==================== SUB-TAB 5: TEST SIMULATOR ==================== --%>
                   <%= if @flag_subtab == "test" do %>
                     <div id="simulator-card" class="gl-card">
                       <h3 class="gl-card-title">Test Evaluation</h3>
@@ -2168,6 +2530,9 @@ defmodule Greenlight.Web.DashboardLive do
                           <strong><%= if @sim_result.enabled?, do: "ENABLED", else: "DISABLED" %></strong>
                           <span class="gl-mono" style="font-size: 11px;"><%= @sim_result.reason %></span>
                         </div>
+                        <%= if @sim_result.enabled? and not is_nil(@sim_result.payload) do %>
+                          <pre id="sim-payload-preview" class="gl-pre"><%= format_pretty_json(@sim_result.payload) %></pre>
+                        <% end %>
                       <% end %>
                     </div>
                   <% end %>
@@ -2788,7 +3153,7 @@ defmodule Greenlight.Web.DashboardLive do
                     style="background: var(--gl-card);"
                   />
                   <div class="gl-muted" style="font-size: 11px; margin-top: 6px;">
-                    Pass as <code class="gl-mono">Authorization: Bearer &lt;token&gt;</code> or <code class="gl-mono">lease_token</code> arg on any tool call.
+                    Pass as <code class="gl-mono">Authorization: Bearer &lt;token&gt;</code> HTTP header (never paste into LLM prompts or tool arguments).
                   </div>
                 </div>
               <% end %>
@@ -2811,7 +3176,7 @@ defmodule Greenlight.Web.DashboardLive do
                   </select>
                 </div>
 
-                <div class="gl-form-grid" style="grid-template-columns: 1fr 1fr auto;">
+                <div class="gl-form-grid" style="grid-template-columns: 1fr 1fr;">
                   <select name="scope" class="gl-select">
                     <option value="all" selected={@mcp_form_scope == "all"}>Scope: All flags</option>
                     <%= for flag <- @flags do %>
@@ -2826,6 +3191,25 @@ defmodule Greenlight.Web.DashboardLive do
                     <option value="write" selected={@mcp_form_access == "write"}>Read + Write (overrides)</option>
                     <option value="admin" selected={@mcp_form_access == "admin"}>Read + Write + Rollout/Admin</option>
                   </select>
+                </div>
+
+                <div class="gl-form-grid" style="grid-template-columns: 1fr auto auto; align-items: center;">
+                  <select name="tools_preset" class="gl-select">
+                    <option value="all" selected={@mcp_form_tools == "all"}>Tools: All in tier</option>
+                    <option value="rollout_only" selected={@mcp_form_tools == "rollout_only"}>Tools: Rollout + Rollback only</option>
+                    <option value="overrides_only" selected={@mcp_form_tools == "overrides_only"}>Tools: Overrides only</option>
+                  </select>
+
+                  <label class="gl-flex gl-muted" style="font-size: 11.5px; cursor: pointer;">
+                    <input type="hidden" name="allow_entity_search" value="false" />
+                    <input
+                      type="checkbox"
+                      name="allow_entity_search"
+                      value="true"
+                      checked={@mcp_form_allow_entity_search}
+                    />
+                    <span>Entity/PII search</span>
+                  </label>
 
                   <button type="submit" class="gl-btn gl-btn-primary">Mint Lease</button>
                 </div>
@@ -2838,7 +3222,7 @@ defmodule Greenlight.Web.DashboardLive do
               </form>
 
               <div class="gl-section-label" style="margin-top: 4px;">
-                Leases (<%= length(@mcp_tokens) %>)
+                Leases &amp; Approval Requests (<%= length(@mcp_tokens) %>)
               </div>
 
               <%= if @mcp_tokens == [] do %>
@@ -2846,11 +3230,17 @@ defmodule Greenlight.Web.DashboardLive do
               <% else %>
                 <div id="mcp-tokens-list" class="gl-list">
                   <%= for tok <- @mcp_tokens do %>
-                    <div id={"mcp-token-#{tok.id}"} class="gl-list-row">
-                      <div>
+                    <div
+                      id={"mcp-token-#{tok.id}"}
+                      class="gl-list-row"
+                      style={if tok.status == :pending or @mcp_highlight_id == tok.id, do: "background: var(--gl-warn-soft);", else: ""}
+                    >
+                      <div style="flex: 1; min-width: 0;">
                         <div class="gl-flex">
                           <strong><%= tok.label %></strong>
-                          <span class="gl-mono gl-muted" style="font-size: 11px;"><%= tok.token_prefix %>…</span>
+                          <span class="gl-mono gl-muted" style="font-size: 11px;">
+                            <%= if tok.session_bound?, do: "session", else: "#{tok.token_prefix}…" %>
+                          </span>
                           <span class={"gl-badge #{mcp_status_class(tok.status)}"}>
                             <%= tok.status %>
                           </span>
@@ -2864,26 +3254,60 @@ defmodule Greenlight.Web.DashboardLive do
                           <% else %>
                             <span class="gl-badge">all flags</span>
                           <% end %>
+                          <%= if tok.allowed_tools != [] do %>
+                            <span class="gl-badge gl-badge-info gl-mono">
+                              <%= Enum.join(tok.allowed_tools, ", ") %>
+                            </span>
+                          <% end %>
+                          <%= if not tok.allow_entity_search do %>
+                            <span class="gl-badge">no PII search</span>
+                          <% end %>
                         </div>
+                        <%= if tok.reason do %>
+                          <div style="font-size: 12px; margin-top: 4px;"><%= tok.reason %></div>
+                        <% end %>
                         <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
-                          <%= format_lease_expiry(tok.expires_at, tok.status) %>
+                          <%= format_lease_expiry(tok.expires_at, tok.status, tok.requested_ttl_minutes) %>
                           <%= if tok.last_used_at do %>
                             · last used <%= format_relative_time(tok.last_used_at) %>
                           <% end %>
                         </div>
                       </div>
 
-                      <%= if tok.status == :active do %>
-                        <button
-                          type="button"
-                          id={"revoke-mcp-token-#{tok.id}"}
-                          phx-click="revoke-mcp-token"
-                          phx-value-id={tok.id}
-                          class="gl-btn gl-btn-sm gl-btn-deny"
-                        >
-                          Revoke
-                        </button>
-                      <% end %>
+                      <div class="gl-flex">
+                        <%= if tok.status == :pending do %>
+                          <button
+                            type="button"
+                            id={"approve-mcp-token-#{tok.id}"}
+                            phx-click="approve-mcp-token"
+                            phx-value-id={tok.id}
+                            class="gl-btn gl-btn-sm gl-btn-allow"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            id={"revoke-mcp-token-#{tok.id}"}
+                            phx-click="revoke-mcp-token"
+                            phx-value-id={tok.id}
+                            class="gl-btn gl-btn-sm gl-btn-deny"
+                          >
+                            Deny
+                          </button>
+                        <% end %>
+
+                        <%= if tok.status == :active do %>
+                          <button
+                            type="button"
+                            id={"revoke-mcp-token-#{tok.id}"}
+                            phx-click="revoke-mcp-token"
+                            phx-value-id={tok.id}
+                            class="gl-btn gl-btn-sm gl-btn-deny"
+                          >
+                            Revoke
+                          </button>
+                        <% end %>
+                      </div>
                     </div>
                   <% end %>
                 </div>
@@ -3091,11 +3515,9 @@ defmodule Greenlight.Web.DashboardLive do
     end
   end
 
-  defp maybe_reload_mcp_tokens(%{assigns: %{mcp_modal_open: true}} = socket) do
+  defp maybe_reload_mcp_tokens(socket) do
     assign(socket, :mcp_tokens, Greenlight.list_mcp_tokens())
   end
-
-  defp maybe_reload_mcp_tokens(socket), do: socket
 
   defp sync_selected_assigns(socket) do
     selected_flag = Enum.find(socket.assigns.flags, &(&1.key == socket.assigns.selected_key))
@@ -3103,9 +3525,21 @@ defmodule Greenlight.Web.DashboardLive do
     selected_segment =
       Enum.find(socket.assigns.segments, &(&1.key == socket.assigns.selected_segment_key))
 
+    audit_logs =
+      if selected_flag,
+        do: Greenlight.list_audit_logs(flag: selected_flag.key, limit: 25),
+        else: []
+
+    payload_draft =
+      if selected_flag && not is_nil(selected_flag.payload),
+        do: format_pretty_json(selected_flag.payload),
+        else: ""
+
     socket
     |> assign(:selected_flag, selected_flag)
     |> assign(:selected_segment, selected_segment)
+    |> assign(:audit_logs, audit_logs)
+    |> assign(:payload_draft, payload_draft)
   end
 
   defp recompute_simulation(socket) do
@@ -3119,10 +3553,11 @@ defmodule Greenlight.Web.DashboardLive do
           |> Enum.map(fn {type, %{id: id}} -> {"#{type}_id", id} end)
           |> Keyword.put(:track, false)
 
-        {enabled?, reason} = Greenlight.evaluate(key, opts)
+        {enabled?, resolved_payload, reason} = Greenlight.evaluate_payload(key, opts)
 
         assign(socket, :sim_result, %{
           enabled?: enabled?,
+          payload: resolved_payload,
           reason: Greenlight.format_reason(reason)
         })
     end
@@ -3133,6 +3568,22 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   defp current_actor_label(socket) do
+    case socket.assigns[:actor_resolver] do
+      [mod_str, fun_str] when is_binary(mod_str) and is_binary(fun_str) ->
+        try do
+          mod = String.to_existing_atom(mod_str)
+          fun = String.to_existing_atom(fun_str)
+          apply(mod, fun, [socket.assigns])
+        rescue
+          _ -> default_actor_label(socket)
+        end
+
+      _ ->
+        default_actor_label(socket)
+    end
+  end
+
+  defp default_actor_label(socket) do
     case socket.assigns[:current_user] do
       %{email: email} when is_binary(email) and email != "" -> email
       %{id: id} -> to_string(id)
@@ -3219,10 +3670,17 @@ defmodule Greenlight.Web.DashboardLive do
   defp health_badge(:unused), do: {"Unused", ""}
 
   defp mcp_status_class(:active), do: "gl-badge-on"
+  defp mcp_status_class(:pending), do: "gl-badge-warn"
   defp mcp_status_class(:revoked), do: "gl-badge-deny"
   defp mcp_status_class(:expired), do: ""
 
-  defp format_lease_expiry(%DateTime{} = expires_at, :active) do
+  defp format_lease_expiry(%DateTime{} = expires_at, :pending, requested_ttl) do
+    mins = requested_ttl || 60
+    diff = max(0, DateTime.diff(expires_at, DateTime.utc_now(), :second))
+    "pending approval for #{mins}m lease · request expires in #{div(diff, 60)}m"
+  end
+
+  defp format_lease_expiry(%DateTime{} = expires_at, :active, _requested_ttl) do
     diff = max(0, DateTime.diff(expires_at, DateTime.utc_now(), :second))
 
     cond do
@@ -3233,8 +3691,29 @@ defmodule Greenlight.Web.DashboardLive do
     end
   end
 
-  defp format_lease_expiry(_dt, :revoked), do: "revoked"
-  defp format_lease_expiry(_dt, :expired), do: "expired"
+  defp format_lease_expiry(_dt, :revoked, _), do: "revoked"
+  defp format_lease_expiry(_dt, :expired, _), do: "expired"
+
+  defp audit_action_class("rolled_back"), do: "gl-badge-warn"
+  defp audit_action_class("global_toggled"), do: "gl-badge-on"
+  defp audit_action_class("payload_updated"), do: "gl-badge-info"
+  defp audit_action_class("flag_deleted"), do: "gl-badge-deny"
+  defp audit_action_class(_), do: "gl-badge-purple"
+
+  defp parse_optional_json(""), do: {:ok, nil}
+
+  defp parse_optional_json(raw) do
+    case Jason.decode(raw) do
+      {:ok, value} -> {:ok, value}
+      {:error, _} -> {:error, "Invalid JSON — enter a valid JSON value (e.g. {\"model\": \"pro\"})"}
+    end
+  end
+
+  defp format_pretty_json(nil), do: ""
+
+  defp format_pretty_json(value) do
+    Jason.encode!(value, pretty: true)
+  end
 
   defp format_relative_time(nil), do: "Never"
 

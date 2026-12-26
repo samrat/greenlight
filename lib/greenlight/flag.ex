@@ -23,6 +23,7 @@ defmodule Greenlight.Flag do
     field :rollout_by, :string, default: ""
     field :rules, {:array, :map}, default: []
     field :segment_keys, {:array, :string}, default: []
+    field :payload, Greenlight.Types.JSON
     field :eval_total, :integer, default: 0
     field :eval_true_count, :integer, default: 0
     field :eval_false_count, :integer, default: 0
@@ -44,7 +45,8 @@ defmodule Greenlight.Flag do
       :rollout_percentage,
       :rollout_by,
       :rules,
-      :segment_keys
+      :segment_keys,
+      :payload
     ])
     |> normalize_key()
     |> normalize_description()

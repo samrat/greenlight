@@ -11,7 +11,39 @@ defmodule Greenlight.Audit do
 
   alias Greenlight.Config
 
-  @flag_functions [:enabled?, :evaluate]
+  @flag_functions [:enabled?, :evaluate, :payload, :evaluate_payload]
+  @max_scan_files 500
+  @max_file_bytes 524_288
+
+  @doc """
+  Validates caller-supplied paths (e.g. from MCP `audit_flags`) so only
+  relative paths inside `lib/` can be scanned, preventing path traversal.
+  """
+  def validate_mcp_paths(paths) when is_list(paths) do
+    normalized = Enum.map(paths, &(&1 |> to_string() |> String.trim()))
+
+    invalid =
+      Enum.find(normalized, fn p ->
+        parts = Path.split(p)
+
+        p == "" or
+          Path.type(p) != :relative or
+          ".." in parts or
+          List.first(parts) != "lib" or
+          String.contains?(p, "\0")
+      end)
+
+    case invalid do
+      nil ->
+        {:ok, normalized}
+
+      bad ->
+        {:error,
+         "Invalid audit path #{inspect(bad)}: only relative paths inside lib/ are allowed"}
+    end
+  end
+
+  def validate_mcp_paths(_), do: {:ok, ["lib"]}
 
   @doc """
   Scans `.ex` / `.heex` (Elixir `.ex`) files under `paths` (defaults to `["lib"]`)
@@ -110,6 +142,7 @@ defmodule Greenlight.Audit do
       end
     end)
     |> Enum.uniq()
+    |> Enum.take(@max_scan_files)
     |> Enum.reduce(%{}, fn file, acc ->
       case scan_file(file) do
         {:ok, found} ->
@@ -124,7 +157,9 @@ defmodule Greenlight.Audit do
   end
 
   def scan_file(path) do
-    with {:ok, source} <- File.read(path),
+    with {:ok, %File.Stat{type: :regular, size: size}} <- File.lstat(path),
+         true <- size <= @max_file_bytes,
+         {:ok, source} <- File.read(path),
          {:ok, ast} <- Code.string_to_quoted(source, file: path) do
       {:ok, extract_from_ast(ast, path)}
     else

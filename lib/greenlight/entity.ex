@@ -168,13 +168,17 @@ defmodule Greenlight.Entity do
   end
 
   defp fuzzy_like_pattern(trimmed) do
-    trimmed
-    |> String.replace(~r/\s+/, "")
-    |> String.graphemes()
-    |> Enum.take(24)
-    |> Enum.map(&escape_like/1)
-    |> Enum.join("%")
-    |> then(&"%#{&1}%")
+    compact = String.replace(trimmed, ~r/\s+/, "")
+
+    if String.length(compact) > 10 do
+      "%#{escape_like(trimmed)}%"
+    else
+      compact
+      |> String.graphemes()
+      |> Enum.map(&escape_like/1)
+      |> Enum.join("%")
+      |> then(&"%#{&1}%")
+    end
   end
 
   defp rank_fuzzy(items, "", limit), do: Enum.take(items, limit)
@@ -369,12 +373,7 @@ defmodule Greenlight.Entity do
             {:ok, stringify_value(Map.get(record, field_atom))}
 
           nil ->
-            val =
-              Enum.find_value(Map.from_struct(record), fn {k, v} ->
-                if Atom.to_string(k) == attr_name, do: v, else: nil
-              end)
-
-            {:ok, stringify_value(val)}
+            :forbidden_attribute
         end
 
       %{mode: :module, module: mod} ->
@@ -423,9 +422,20 @@ defmodule Greenlight.Entity do
   """
   def related_entities(entity_type, record) do
     case Config.entity_by_type(entity_type) do
-      %{mode: :schema, related_assocs: assocs} when is_list(assocs) and assocs != [] ->
-        assoc_names = Enum.map(assocs, &elem(&1, 0))
-        loaded = Config.repo().preload(record, assoc_names)
+      %{mode: :schema, schema: schema, related_assocs: assocs}
+      when is_list(assocs) and assocs != [] ->
+        preload_specs =
+          Enum.map(assocs, fn {assoc_name, _target_type} ->
+            case schema.__schema__(:association, assoc_name) do
+              %Ecto.Association.Has{related: related_schema} ->
+                {assoc_name, from(r in related_schema, limit: 25)}
+
+              _ ->
+                assoc_name
+            end
+          end)
+
+        loaded = Config.repo().preload(record, preload_specs)
 
         assocs
         |> Enum.flat_map(fn {assoc_name, target_type} ->
@@ -433,6 +443,7 @@ defmodule Greenlight.Entity do
           |> Map.get(assoc_name)
           |> List.wrap()
           |> Enum.reject(&is_nil/1)
+          |> Enum.take(25)
           |> Enum.map(fn related_rec ->
             summarize(target_type, related_rec)
             |> Map.put(:relation, Atom.to_string(assoc_name))

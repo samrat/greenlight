@@ -18,7 +18,7 @@ defmodule Greenlight do
 
   import Ecto.Query, warn: false
 
-  alias Greenlight.{Cache, Config, Entity, Flag, MCPToken, Override, Segment, Stats}
+  alias Greenlight.{AuditLog, Cache, Config, Entity, Flag, MCPToken, Override, Segment, Stats}
 
   @test_override_dict_key :greenlight_test_overrides
 
@@ -59,7 +59,7 @@ defmodule Greenlight do
   # ---------------------------------------------------------------------------
 
   def enabled?(flag, opts \\ []) do
-    {result, _reason} = evaluate(flag, opts)
+    {result, _payload, _reason} = evaluate_payload(flag, opts)
     result
   end
 
@@ -70,13 +70,44 @@ defmodule Greenlight do
   incrementing live telemetry counters (used by the dashboard simulator).
   """
   def evaluate(flag, opts \\ []) do
+    {result, _payload, reason} = evaluate_payload(flag, opts)
+    {result, reason}
+  end
+
+  @doc """
+  Returns the resolved JSON payload for `flag` when it evaluates to `true`,
+  or `default` (defaults to `nil`) when the flag is `false` or has no payload.
+
+  Entity overrides that carry a custom `payload` take precedence over the
+  flag's default payload.
+  """
+  def payload(flag, opts \\ [], default \\ nil) do
+    case evaluate_payload(flag, opts) do
+      {true, nil, _reason} -> default
+      {true, value, _reason} -> value
+      {false, _value, _reason} -> default
+    end
+  end
+
+  @doc """
+  Evaluates `flag` and returns `{enabled?, payload, reason}`.
+
+  When `enabled?` is `false`, `payload` is always `nil`.
+  """
+  def evaluate_payload(flag, opts \\ []) do
     flag_key = normalize_key(flag)
     {track?, eval_opts} = extract_track_opt(opts)
 
-    {result, reason} =
+    {result, resolved_payload, reason} =
       case get_test_override(flag_key) do
-        {:ok, value} ->
-          {value, :test_override}
+        {:ok, {value, {:ok, test_payload}}} ->
+          {value, if(value, do: test_payload, else: nil), :test_override}
+
+        {:ok, {value, :none}} ->
+          {value, if(value, do: default_registered_payload(flag_key), else: nil), :test_override}
+
+        {:ok, value} when is_boolean(value) ->
+          {value, if(value, do: default_registered_payload(flag_key), else: nil), :test_override}
 
         :none ->
           ctx = normalize_context(eval_opts)
@@ -88,20 +119,27 @@ defmodule Greenlight do
       Stats.record(flag_key, result, reason)
     end
 
-    {result, reason}
+    {result, resolved_payload, reason}
   end
 
   # ---------------------------------------------------------------------------
   # Test Helpers (async-safe process overrides)
   # ---------------------------------------------------------------------------
 
-  def put_test_override(flag, enabled) when is_boolean(enabled) do
+  def put_test_override(flag, enabled, opts \\ []) when is_boolean(enabled) do
+    payload_opt =
+      if Keyword.has_key?(opts, :payload), do: {:ok, Keyword.get(opts, :payload)}, else: :none
+
     overrides =
       Process.get(@test_override_dict_key, %{})
-      |> Map.put(normalize_key(flag), enabled)
+      |> Map.put(normalize_key(flag), {enabled, payload_opt})
 
     Process.put(@test_override_dict_key, overrides)
     :ok
+  end
+
+  def put_test_payload(flag, payload_value) do
+    put_test_override(flag, true, payload: payload_value)
   end
 
   def clear_test_overrides do
@@ -115,57 +153,132 @@ defmodule Greenlight do
 
   def enable(flag, opts \\ []) do
     case extract_override_target(opts) do
-      nil -> set_global(flag, true)
+      nil -> set_global(flag, true, opts)
       {entity_type, entity_id} -> set_override(flag, entity_type, entity_id, true, opts)
     end
   end
 
   def disable(flag, opts \\ []) do
     case extract_override_target(opts) do
-      nil -> set_global(flag, false)
+      nil -> set_global(flag, false, opts)
       {entity_type, entity_id} -> set_override(flag, entity_type, entity_id, false, opts)
     end
   end
 
-  def set_global(flag, enabled) when is_boolean(enabled) do
-    with {:ok, record} <- ensure_flag(flag) do
-      update_flag(record, %{enabled: enabled})
+  def set_global(flag, enabled, opts \\ []) when is_boolean(enabled) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
+      update_flag(
+        record,
+        %{enabled: enabled},
+        Keyword.merge(
+          [
+            action: "global_toggled",
+            summary:
+              "Global #{if record.enabled, do: "ON", else: "OFF"} → #{if enabled, do: "ON", else: "OFF"}"
+          ],
+          opts
+        )
+      )
     end
   end
 
-  def create_flag(attrs) when is_map(attrs) do
+  def set_payload(flag, payload_value, opts \\ []) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
+      summary =
+        if is_nil(payload_value), do: "Cleared default payload", else: "Updated default payload"
+
+      update_flag(
+        record,
+        %{payload: payload_value},
+        Keyword.merge([action: "payload_updated", summary: summary], opts)
+      )
+    end
+  end
+
+  def create_flag(attrs, opts \\ []) when is_map(attrs) do
     %Flag{}
     |> Flag.changeset(attrs)
     |> Config.repo().insert()
-    |> tap_broadcast()
-  end
+    |> case do
+      {:ok, %Flag{key: key} = flag} ->
+        after_state = capture_flag_snapshot(key)
 
-  def update_flag(%Flag{} = flag, attrs) when is_map(attrs) do
-    flag
-    |> Flag.changeset(attrs)
-    |> Config.repo().update()
-    |> tap_broadcast()
-  end
+        record_audit(
+          key,
+          "flag_created",
+          nil,
+          after_state,
+          Keyword.put_new(opts, :summary, "Created flag :#{key}")
+        )
 
-  def update_flag(flag_key, attrs)
-      when (is_binary(flag_key) or is_atom(flag_key)) and is_map(attrs) do
-    with {:ok, record} <- ensure_flag(flag_key) do
-      update_flag(record, attrs)
+        broadcast_change(key)
+        {:ok, flag}
+
+      {:error, cs} ->
+        {:error, cs}
     end
   end
 
-  def delete_flag(%Flag{} = flag) do
+  def update_flag(flag, attrs, opts \\ [])
+
+  def update_flag(%Flag{} = flag, attrs, opts) when is_map(attrs) do
+    before_state = capture_flag_snapshot(flag.key)
+
     flag
-    |> Config.repo().delete()
-    |> tap_broadcast()
+    |> Flag.changeset(attrs)
+    |> Config.repo().update()
+    |> case do
+      {:ok, %Flag{key: key} = updated} ->
+        after_state = capture_flag_snapshot(key)
+        action = Keyword.get(opts, :action) || infer_update_action(before_state, after_state)
+        summary = Keyword.get(opts, :summary) || build_update_summary(before_state, after_state)
+        record_audit(key, action, before_state, after_state, Keyword.put(opts, :summary, summary))
+        broadcast_change(key)
+        {:ok, updated}
+
+      {:error, cs} ->
+        {:error, cs}
+    end
   end
 
-  def delete_flag(flag_key) when is_binary(flag_key) or is_atom(flag_key) do
+  def update_flag(flag_key, attrs, opts)
+      when (is_binary(flag_key) or is_atom(flag_key)) and is_map(attrs) do
+    with {:ok, record} <- ensure_flag(flag_key, opts) do
+      update_flag(record, attrs, opts)
+    end
+  end
+
+  def delete_flag(flag, opts \\ [])
+
+  def delete_flag(%Flag{key: key} = flag, opts) do
+    before_state = capture_flag_snapshot(key)
+
+    flag
+    |> Config.repo().delete()
+    |> case do
+      {:ok, deleted} ->
+        record_audit(
+          key,
+          "flag_deleted",
+          before_state,
+          nil,
+          Keyword.put_new(opts, :summary, "Deleted flag :#{key}")
+        )
+
+        broadcast_change(key)
+        {:ok, deleted}
+
+      {:error, cs} ->
+        {:error, cs}
+    end
+  end
+
+  def delete_flag(flag_key, opts) when is_binary(flag_key) or is_atom(flag_key) do
     key = normalize_key(flag_key)
 
     case Config.repo().get_by(Flag, key: key) do
       nil -> {:error, :not_found}
-      %Flag{} = record -> delete_flag(record)
+      %Flag{} = record -> delete_flag(record, opts)
     end
   end
 
@@ -173,26 +286,59 @@ defmodule Greenlight do
     entity_type_str = normalize_key(entity_type)
     entity_id_str = to_string(entity_id)
 
-    with {:ok, record} <- ensure_flag(flag) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
+      before_state = capture_flag_snapshot(record.key)
+      has_payload_opt? = Keyword.has_key?(opts, :payload)
+
+      existing_override =
+        Config.repo().get_by(Override,
+          flag_id: record.id,
+          entity_type: entity_type_str,
+          entity_id: entity_id_str
+        )
+
+      payload_val =
+        if has_payload_opt?,
+          do: Keyword.get(opts, :payload),
+          else: existing_override && existing_override.payload
+
+      actor = Keyword.get(opts, :actor) || Keyword.get(opts, :updated_by)
+
       attrs = %{
         flag_id: record.id,
         entity_type: entity_type_str,
         entity_id: entity_id_str,
         enabled: enabled,
-        note: Keyword.get(opts, :note),
-        updated_by: Keyword.get(opts, :updated_by)
+        payload: payload_val,
+        note: Keyword.get(opts, :note, existing_override && existing_override.note),
+        updated_by: Keyword.get(opts, :updated_by) || actor
       }
 
       changeset = Override.changeset(%Override{}, attrs)
 
       Config.repo().insert(
         changeset,
-        on_conflict: {:replace, [:enabled, :note, :updated_by, :updated_at]},
+        on_conflict: {:replace, [:enabled, :payload, :note, :updated_by, :updated_at]},
         conflict_target: [:flag_id, :entity_type, :entity_id],
         returning: true
       )
       |> case do
         {:ok, override} ->
+          after_state = capture_flag_snapshot(record.key)
+          verb = if enabled, do: "Allow", else: "Deny"
+          payload_suffix = if not is_nil(override.payload), do: " (+ payload)", else: ""
+
+          summary =
+            "Override #{verb} #{entity_type_str}:#{truncate_id(entity_id_str)}#{payload_suffix}"
+
+          record_audit(
+            record.key,
+            "override_set",
+            before_state,
+            after_state,
+            Keyword.merge([actor: actor, summary: summary], opts)
+          )
+
           broadcast_change(record.key)
           {:ok, override}
 
@@ -202,7 +348,7 @@ defmodule Greenlight do
     end
   end
 
-  def delete_override(flag, entity_type, entity_id) do
+  def delete_override(flag, entity_type, entity_id, opts \\ []) do
     key = normalize_key(flag)
     entity_type_str = normalize_key(entity_type)
     entity_id_str = to_string(entity_id)
@@ -212,6 +358,8 @@ defmodule Greenlight do
         {:ok, 0}
 
       %Flag{id: flag_id} ->
+        before_state = capture_flag_snapshot(key)
+
         {count, _} =
           from(o in Override,
             where:
@@ -221,56 +369,105 @@ defmodule Greenlight do
           )
           |> Config.repo().delete_all()
 
+        if count > 0 do
+          after_state = capture_flag_snapshot(key)
+
+          record_audit(
+            key,
+            "override_deleted",
+            before_state,
+            after_state,
+            Keyword.put_new(
+              opts,
+              :summary,
+              "Removed override for #{entity_type_str}:#{truncate_id(entity_id_str)}"
+            )
+          )
+        end
+
         broadcast_change(key)
         {:ok, count}
     end
   end
 
-  def add_rule(flag, rule_attrs) when is_map(rule_attrs) do
-    with {:ok, record} <- ensure_flag(flag) do
+  def add_rule(flag, rule_attrs, opts \\ []) when is_map(rule_attrs) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
+      field = to_string(Map.get(rule_attrs, "field") || Map.get(rule_attrs, :field) || "")
+      op = to_string(Map.get(rule_attrs, "op") || Map.get(rule_attrs, :op) || "")
+      value = to_string(Map.get(rule_attrs, "value") || Map.get(rule_attrs, :value) || "")
+
       new_rule = %{
         "id" => Ecto.UUID.generate(),
-        "field" => to_string(Map.get(rule_attrs, "field") || Map.get(rule_attrs, :field) || ""),
-        "op" => to_string(Map.get(rule_attrs, "op") || Map.get(rule_attrs, :op) || ""),
-        "value" => to_string(Map.get(rule_attrs, "value") || Map.get(rule_attrs, :value) || "")
+        "field" => field,
+        "op" => op,
+        "value" => value
       }
 
-      update_flag(record, %{rules: (record.rules || []) ++ [new_rule]})
+      update_flag(
+        record,
+        %{rules: (record.rules || []) ++ [new_rule]},
+        Keyword.merge(
+          [action: "rule_added", summary: "Added rule: #{field} #{op} #{value}"],
+          opts
+        )
+      )
     end
   end
 
-  def remove_rule(flag, rule_id) when is_binary(rule_id) do
-    with {:ok, record} <- ensure_flag(flag) do
+  def remove_rule(flag, rule_id, opts \\ []) when is_binary(rule_id) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
+      removed = Enum.find(record.rules || [], &(Map.get(&1, "id") == rule_id))
       remaining = Enum.reject(record.rules || [], &(Map.get(&1, "id") == rule_id))
-      update_flag(record, %{rules: remaining})
+
+      summary =
+        case removed do
+          %{"field" => f, "op" => o, "value" => v} -> "Removed rule: #{f} #{o} #{v}"
+          _ -> "Removed targeting rule"
+        end
+
+      update_flag(
+        record,
+        %{rules: remaining},
+        Keyword.merge([action: "rule_removed", summary: summary], opts)
+      )
     end
   end
 
   @doc """
   Attaches a reusable segment (by key) to `flag`.
   """
-  def attach_segment(flag, segment_key) do
+  def attach_segment(flag, segment_key, opts \\ []) do
     seg_key = normalize_key(segment_key)
 
-    with {:ok, record} <- ensure_flag(flag) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
       next_keys = Enum.uniq((record.segment_keys || []) ++ [seg_key])
-      update_flag(record, %{segment_keys: next_keys})
+
+      update_flag(
+        record,
+        %{segment_keys: next_keys},
+        Keyword.merge([action: "segment_attached", summary: "Attached segment @#{seg_key}"], opts)
+      )
     end
   end
 
   @doc """
   Detaches a reusable segment (by key) from `flag`.
   """
-  def detach_segment(flag, segment_key) do
+  def detach_segment(flag, segment_key, opts \\ []) do
     seg_key = normalize_key(segment_key)
 
-    with {:ok, record} <- ensure_flag(flag) do
+    with {:ok, record} <- ensure_flag(flag, opts) do
       next_keys = Enum.reject(record.segment_keys || [], &(&1 == seg_key))
-      update_flag(record, %{segment_keys: next_keys})
+
+      update_flag(
+        record,
+        %{segment_keys: next_keys},
+        Keyword.merge([action: "segment_detached", summary: "Detached segment @#{seg_key}"], opts)
+      )
     end
   end
 
-  def ensure_flag(flag) do
+  def ensure_flag(flag, _opts \\ []) do
     key = normalize_key(flag)
     repo = Config.repo()
 
@@ -279,13 +476,19 @@ defmodule Greenlight do
         {:ok, existing}
 
       nil ->
-        meta = Map.get(Config.known_flags_by_key(), key, %{description: "", default: false})
+        meta =
+          Map.get(Config.known_flags_by_key(), key, %{
+            description: "",
+            default: false,
+            payload: nil
+          })
 
         %Flag{}
         |> Flag.changeset(%{
           key: key,
           description: meta.description,
           enabled: meta.default,
+          payload: meta.payload,
           rollout_by: Config.default_rollout_by()
         })
         |> repo.insert(on_conflict: :nothing, conflict_target: :key)
@@ -304,6 +507,179 @@ defmodule Greenlight do
             {:error, cs}
         end
     end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Audit Log & 1-Click Atomic Rollback
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Lists recent audit log entries (newest first).
+
+  Options:
+    * `:flag` - Filter to a single flag key
+    * `:allowed_flags` - Optional list of allowed flag keys (for scoped MCP leases)
+    * `:limit` - Max rows (default `30`, max `200`)
+  """
+  def list_audit_logs(opts \\ []) do
+    limit = opts |> Keyword.get(:limit, 30) |> max(1) |> min(200)
+    flag_filter = Keyword.get(opts, :flag)
+    allowed_flags = Keyword.get(opts, :allowed_flags, [])
+
+    query = from(a in AuditLog, order_by: [desc: a.seq], limit: ^limit)
+
+    query =
+      if is_binary(flag_filter) or is_atom(flag_filter) do
+        if flag_filter in [nil, ""] do
+          query
+        else
+          key = normalize_key(flag_filter)
+          from(a in query, where: a.flag_key == ^key)
+        end
+      else
+        query
+      end
+
+    query =
+      if is_list(allowed_flags) and allowed_flags != [] do
+        normalized = Enum.map(allowed_flags, &normalize_key/1)
+        from(a in query, where: a.flag_key in ^normalized)
+      else
+        query
+      end
+
+    Config.repo().all(query)
+    |> Enum.map(fn entry ->
+      %{
+        id: entry.id,
+        flag_key: entry.flag_key,
+        action: entry.action,
+        actor: entry.actor,
+        summary: entry.summary,
+        before_state: entry.before_state,
+        after_state: entry.after_state,
+        diff: build_audit_diff(entry.before_state, entry.after_state),
+        can_rollback?: not is_nil(entry.before_state),
+        inserted_at: entry.inserted_at
+      }
+    end)
+  end
+
+  def get_audit_log(id) when is_binary(id) do
+    Config.repo().get(AuditLog, id)
+  end
+
+  @doc """
+  Atomically rolls a flag (including all of its entity overrides and payload)
+  back to the `before_state` captured in the given `audit_log_id`.
+
+  Records a new `"rolled_back"` audit entry so rollbacks themselves are audited
+  and reversible.
+  """
+  def rollback_flag(audit_log_id, opts \\ []) when is_binary(audit_log_id) do
+    repo = Config.repo()
+
+    case repo.get(AuditLog, audit_log_id) do
+      nil ->
+        {:error, :not_found}
+
+      %AuditLog{before_state: nil} ->
+        {:error, :no_before_state}
+
+      %AuditLog{flag_key: flag_key, before_state: target_state} = entry ->
+        actor = Keyword.get(opts, :actor) || "system"
+
+        result =
+          repo.transaction(fn ->
+            current_state = capture_flag_snapshot(flag_key)
+
+            flag_attrs = %{
+              key: flag_key,
+              description: Map.get(target_state, "description", ""),
+              enabled: Map.get(target_state, "enabled", false),
+              rollout_percentage: Map.get(target_state, "rollout_percentage", 0),
+              rollout_by: Map.get(target_state, "rollout_by") || Config.default_rollout_by(),
+              rules: Map.get(target_state, "rules", []),
+              segment_keys: Map.get(target_state, "segment_keys", []),
+              payload: Map.get(target_state, "payload")
+            }
+
+            restored_flag =
+              case repo.get_by(Flag, key: flag_key) do
+                nil ->
+                  case %Flag{} |> Flag.changeset(flag_attrs) |> repo.insert() do
+                    {:ok, f} -> f
+                    {:error, cs} -> repo.rollback(cs)
+                  end
+
+                %Flag{} = existing ->
+                  case existing |> Flag.changeset(flag_attrs) |> repo.update() do
+                    {:ok, f} -> f
+                    {:error, cs} -> repo.rollback(cs)
+                  end
+              end
+
+            from(o in Override, where: o.flag_id == ^restored_flag.id)
+            |> repo.delete_all()
+
+            Enum.each(Map.get(target_state, "overrides", []), fn ov ->
+              ov_attrs = %{
+                flag_id: restored_flag.id,
+                entity_type: Map.get(ov, "entity_type"),
+                entity_id: Map.get(ov, "entity_id"),
+                enabled: Map.get(ov, "enabled"),
+                payload: Map.get(ov, "payload"),
+                note: Map.get(ov, "note"),
+                updated_by: Map.get(ov, "updated_by")
+              }
+
+              case %Override{} |> Override.changeset(ov_attrs) |> repo.insert() do
+                {:ok, _} -> :ok
+                {:error, cs} -> repo.rollback(cs)
+              end
+            end)
+
+            restored_state = capture_flag_snapshot(flag_key)
+            rollback_summary = "Rolled back: #{entry.summary}"
+
+            %AuditLog{}
+            |> AuditLog.changeset(%{
+              flag_key: flag_key,
+              action: "rolled_back",
+              actor: actor,
+              summary: rollback_summary,
+              before_state: current_state,
+              after_state: restored_state
+            })
+            |> repo.insert()
+
+            restored_flag
+          end)
+
+        case result do
+          {:ok, restored_flag} ->
+            broadcast_change(flag_key)
+            {:ok, restored_flag}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  @doc """
+  Deletes audit log entries older than `:days` (default `90`).
+  Returns `{:ok, deleted_count}`.
+  """
+  def prune_audit_logs(opts \\ []) do
+    days = opts |> Keyword.get(:days, 90) |> max(1)
+    cutoff = DateTime.utc_now() |> DateTime.add(-days * 86_400, :second)
+
+    {count, _} =
+      from(a in AuditLog, where: a.inserted_at < ^cutoff)
+      |> Config.repo().delete_all()
+
+    {:ok, count}
   end
 
   # ---------------------------------------------------------------------------
@@ -458,8 +834,12 @@ defmodule Greenlight do
   # Scoped, Time-Bounded MCP Agent Leases
   # ---------------------------------------------------------------------------
 
+  @invalid_token_table :greenlight_invalid_tokens
+  @invalid_token_ttl_ms 5_000
+  @max_invalid_token_cache 2_000
+
   @doc """
-  Creates a time-bounded, flag-scoped MCP agent lease token.
+  Creates a time-bounded, flag- and tool-scoped MCP agent Bearer lease token.
 
   Returns `{:ok, %Greenlight.MCPToken{}, raw_token}` — `raw_token` (`"gl_lease_..."`)
   is only returned once; only its SHA-256 hash is stored in Postgres.
@@ -469,11 +849,14 @@ defmodule Greenlight do
     * `:label` - Human name for the lease (e.g. `"Sentry Rollout Agent"`)
     * `:permissions` - List from `[:read, :write, :admin]` (default `[:read, :write]`)
     * `:allowed_flags` - Optional list of flag keys (default `[]` = all flags)
+    * `:allowed_tools` - Optional list of allowed mutating tool names (default `[]` = all in tier)
+    * `:allow_entity_search` - Whether `search_entities` / `flags_for_entity` are permitted (default `true`)
     * `:ttl_minutes` - Lease duration in minutes (default `60`, max `43_200` = 30 days)
     * `:expires_at` - Explicit `%DateTime{}` override instead of `:ttl_minutes`
     * `:created_by` - Optional admin attribution (e.g. email)
   """
   def create_mcp_token(attrs) when is_map(attrs) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
     raw_token = "gl_lease_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
     token_prefix = String.slice(raw_token, 0, 14)
     token_hash = hash_mcp_token(raw_token)
@@ -488,7 +871,18 @@ defmodule Greenlight do
             (Map.get(attrs, :ttl_minutes) || Map.get(attrs, "ttl_minutes") || 60)
             |> parse_ttl_minutes()
 
-          DateTime.utc_now() |> DateTime.add(ttl * 60, :second) |> DateTime.truncate(:second)
+          DateTime.add(now, ttl * 60, :second)
+      end
+
+    allow_entity_search =
+      case Map.fetch(attrs, :allow_entity_search) do
+        {:ok, v} when is_boolean(v) -> v
+        _ ->
+          case Map.fetch(attrs, "allow_entity_search") do
+            {:ok, v} when is_boolean(v) -> v
+            {:ok, "false"} -> false
+            _ -> true
+          end
       end
 
     token_attrs = %{
@@ -498,6 +892,9 @@ defmodule Greenlight do
       permissions:
         Map.get(attrs, :permissions) || Map.get(attrs, "permissions") || ["read", "write"],
       allowed_flags: Map.get(attrs, :allowed_flags) || Map.get(attrs, "allowed_flags") || [],
+      allowed_tools: Map.get(attrs, :allowed_tools) || Map.get(attrs, "allowed_tools") || [],
+      allow_entity_search: allow_entity_search,
+      approved_at: now,
       expires_at: expires_at,
       created_by: Map.get(attrs, :created_by) || Map.get(attrs, "created_by")
     }
@@ -516,56 +913,203 @@ defmodule Greenlight do
   end
 
   @doc """
-  Verifies a raw `"gl_lease_..."` token, checking revocation and expiration.
-  Updates `last_used_at` (throttled to 30s) and returns `{:ok, lease_info}`.
+  Creates a pending, session-bound elevation request for an MCP session
+  (`Mcp-Session-Id`). No raw bearer secret is ever created or shown to the LLM.
+  An authenticated admin approves the request out-of-band in `/admin/flags`.
   """
-  def verify_mcp_token("gl_lease_" <> _ = raw_token) do
-    hash = hash_mcp_token(raw_token)
+  def request_session_elevation(session_id, attrs)
+      when is_binary(session_id) and session_id != "" and is_map(attrs) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    session_hash = hash_mcp_token(session_id)
+    unique_hash = "sess:" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    requested_ttl =
+      (Map.get(attrs, :ttl_minutes) || Map.get(attrs, "ttl_minutes") || 60)
+      |> parse_ttl_minutes()
+
+    # Pending approval window expires in 15 minutes if not approved
+    pending_expires_at = DateTime.add(now, 15 * 60, :second)
+
+    allow_entity_search =
+      case Map.fetch(attrs, :allow_entity_search) do
+        {:ok, v} when is_boolean(v) -> v
+        _ ->
+          case Map.fetch(attrs, "allow_entity_search") do
+            {:ok, v} when is_boolean(v) -> v
+            {:ok, "false"} -> false
+            _ -> false
+          end
+      end
+
+    token_attrs = %{
+      label: Map.get(attrs, :label) || Map.get(attrs, "label") || "MCP Session Elevation",
+      token_prefix: "session",
+      token_hash: unique_hash,
+      session_id_hash: session_hash,
+      permissions:
+        Map.get(attrs, :permissions) || Map.get(attrs, "permissions") || ["read", "write"],
+      allowed_flags: Map.get(attrs, :allowed_flags) || Map.get(attrs, "allowed_flags") || [],
+      allowed_tools: Map.get(attrs, :allowed_tools) || Map.get(attrs, "allowed_tools") || [],
+      allow_entity_search: allow_entity_search,
+      approved_at: nil,
+      requested_ttl_minutes: requested_ttl,
+      reason: Map.get(attrs, :reason) || Map.get(attrs, "reason"),
+      expires_at: pending_expires_at
+    }
+
+    %MCPToken{}
+    |> MCPToken.changeset(token_attrs)
+    |> Config.repo().insert()
+    |> case do
+      {:ok, record} ->
+        broadcast_change(:mcp_tokens)
+        {:ok, record}
+
+      {:error, cs} ->
+        {:error, cs}
+    end
+  end
+
+  @doc """
+  Approves a `:pending` session-bound elevation request, activating its
+  requested TTL immediately for that MCP session.
+  """
+  def approve_mcp_token(id, opts \\ []) when is_binary(id) do
     repo = Config.repo()
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
-    case repo.get_by(MCPToken, token_hash: hash) do
+    case repo.get(MCPToken, id) do
       nil ->
-        {:error, :invalid}
+        {:error, :not_found}
 
-      %MCPToken{revoked_at: revoked_at} when not is_nil(revoked_at) ->
-        {:error, :revoked}
+      %MCPToken{} = token ->
+        case MCPToken.status(token, now) do
+          :pending ->
+            ttl = parse_ttl_minutes(token.requested_ttl_minutes || 60)
+            active_until = DateTime.add(now, ttl * 60, :second)
+            actor = Keyword.get(opts, :actor) || token.created_by
 
-      %MCPToken{expires_at: expires_at} = token ->
-        if DateTime.compare(now, expires_at) == :lt do
-          maybe_touch_mcp_token(repo, token, now)
+            token
+            |> MCPToken.changeset(%{
+              approved_at: now,
+              expires_at: active_until,
+              created_by: actor
+            })
+            |> repo.update()
+            |> case do
+              {:ok, updated} ->
+                broadcast_change(:mcp_tokens)
+                {:ok, updated}
 
-          perms =
-            Enum.map(token.permissions || ["read"], fn
-              "write" -> :write
-              "overrides" -> :write
-              "admin" -> :admin
-              _ -> :read
-            end)
-            |> Enum.uniq()
-
-          actor =
-            case token.created_by do
-              by when is_binary(by) and by != "" -> "mcp:#{token.label} (#{by})"
-              _ -> "mcp:#{token.label}"
+              {:error, cs} ->
+                {:error, cs}
             end
 
-          {:ok,
-           %{
-             id: token.id,
-             label: token.label,
-             permissions: perms,
-             allowed_flags: token.allowed_flags || [],
-             actor: actor,
-             expires_at: token.expires_at
-           }}
-        else
-          {:error, :expired}
+          other ->
+            {:error, other}
         end
     end
   end
 
+  @doc """
+  Looks up an active, admin-approved elevation lease bound to `Mcp-Session-Id`.
+  """
+  def verify_mcp_session(session_id) when is_binary(session_id) and session_id != "" do
+    session_hash = hash_mcp_token(session_id)
+    repo = Config.repo()
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    query =
+      from(t in MCPToken,
+        where:
+          t.session_id_hash == ^session_hash and
+            not is_nil(t.approved_at) and
+            is_nil(t.revoked_at) and
+            t.expires_at > ^now,
+        order_by: [desc: t.approved_at],
+        limit: 1
+      )
+
+    case repo.one(query) do
+      nil ->
+        :none
+
+      %MCPToken{} = token ->
+        maybe_touch_mcp_token(repo, token, now)
+        {:ok, serialize_verified_lease(token)}
+    end
+  end
+
+  def verify_mcp_session(_), do: :none
+
+  @doc """
+  Verifies a raw `"gl_lease_..."` Bearer token, checking revocation, approval,
+  and expiration. Uses a short bounded ETS negative-cache for invalid hashes
+  to protect Postgres against unauthenticated token floods.
+  """
+  def verify_mcp_token("gl_lease_" <> _ = raw_token) do
+    hash = hash_mcp_token(raw_token)
+
+    if negative_cached_invalid_token?(hash) do
+      {:error, :invalid}
+    else
+      repo = Config.repo()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      case repo.get_by(MCPToken, token_hash: hash) do
+        nil ->
+          cache_invalid_token(hash)
+          {:error, :invalid}
+
+        %MCPToken{session_id_hash: sh} when not is_nil(sh) ->
+          {:error, :invalid}
+
+        %MCPToken{revoked_at: revoked_at} when not is_nil(revoked_at) ->
+          {:error, :revoked}
+
+        %MCPToken{approved_at: nil} ->
+          {:error, :pending}
+
+        %MCPToken{expires_at: expires_at} = token ->
+          if DateTime.compare(now, expires_at) == :lt do
+            maybe_touch_mcp_token(repo, token, now)
+            {:ok, serialize_verified_lease(token)}
+          else
+            {:error, :expired}
+          end
+      end
+    end
+  end
+
   def verify_mcp_token(_), do: {:error, :invalid}
+
+  defp serialize_verified_lease(%MCPToken{} = token) do
+    perms =
+      Enum.map(token.permissions || ["read"], fn
+        "write" -> :write
+        "overrides" -> :write
+        "admin" -> :admin
+        _ -> :read
+      end)
+      |> Enum.uniq()
+
+    actor =
+      case token.created_by do
+        by when is_binary(by) and by != "" -> "mcp:#{token.label} (#{by})"
+        _ -> "mcp:#{token.label}"
+      end
+
+    %{
+      id: token.id,
+      label: token.label,
+      permissions: perms,
+      allowed_flags: token.allowed_flags || [],
+      allowed_tools: token.allowed_tools || [],
+      allow_entity_search: token.allow_entity_search != false,
+      actor: actor,
+      expires_at: token.expires_at
+    }
+  end
 
   def list_mcp_tokens do
     now = DateTime.utc_now()
@@ -573,20 +1117,78 @@ defmodule Greenlight do
     from(t in MCPToken, order_by: [desc: t.inserted_at], limit: 50)
     |> Config.repo().all()
     |> Enum.map(fn t ->
+      status = MCPToken.status(t, now)
+
       %{
         id: t.id,
         label: t.label,
         token_prefix: t.token_prefix,
         permissions: t.permissions || ["read"],
         allowed_flags: t.allowed_flags || [],
+        allowed_tools: t.allowed_tools || [],
+        allow_entity_search: t.allow_entity_search != false,
+        session_bound?: not is_nil(t.session_id_hash),
+        approved_at: t.approved_at,
+        requested_ttl_minutes: t.requested_ttl_minutes,
+        reason: t.reason,
         expires_at: t.expires_at,
         revoked_at: t.revoked_at,
         last_used_at: t.last_used_at,
         created_by: t.created_by,
         inserted_at: t.inserted_at,
-        status: MCPToken.status(t, now)
+        status: status
       }
     end)
+    |> Enum.sort_by(fn t ->
+      rank =
+        case t.status do
+          :pending -> 0
+          :active -> 1
+          _ -> 2
+        end
+
+      {rank, -(DateTime.to_unix(t.inserted_at))}
+    end)
+  end
+
+  defp negative_cached_invalid_token?(hash) do
+    ensure_invalid_token_table()
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(@invalid_token_table, hash) do
+      [{^hash, expires_at}] when expires_at > now -> true
+      [{^hash, _expired}] ->
+        :ets.delete(@invalid_token_table, hash)
+        false
+
+      _ ->
+        false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp cache_invalid_token(hash) do
+    ensure_invalid_token_table()
+
+    if :ets.info(@invalid_token_table, :size) < @max_invalid_token_cache do
+      :ets.insert(
+        @invalid_token_table,
+        {hash, System.monotonic_time(:millisecond) + @invalid_token_ttl_ms}
+      )
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp ensure_invalid_token_table do
+    if :ets.whereis(@invalid_token_table) == :undefined do
+      :ets.new(@invalid_token_table, [:named_table, :set, :public, read_concurrency: true])
+    end
+  rescue
+    ArgumentError -> :ok
   end
 
   def revoke_mcp_token(id) when is_binary(id) do
@@ -682,6 +1284,7 @@ defmodule Greenlight do
           key: meta.key,
           description: meta.description,
           enabled: meta.default,
+          payload: meta.payload,
           rollout_percentage: 0,
           rollout_by: Config.default_rollout_by(),
           rules: [],
@@ -719,6 +1322,7 @@ defmodule Greenlight do
                   key: meta.key,
                   description: meta.description,
                   enabled: meta.default,
+                  payload: meta.payload,
                   rollout_percentage: 0,
                   rollout_by: Config.default_rollout_by(),
                   rules: [],
@@ -757,12 +1361,14 @@ defmodule Greenlight do
                 o.entity_type == type and o.entity_id == id_str
               end)
 
-            {effective_enabled, reason} = evaluate(flag.key, Keyword.put([ctx: eval_ctx], :track, false))
+            {effective_enabled, effective_payload, reason} =
+              evaluate_payload(flag.key, Keyword.put([ctx: eval_ctx], :track, false))
 
             %{
               flag: flag,
               override: override,
               effective_enabled: effective_enabled,
+              effective_payload: effective_payload,
               reason: reason
             }
           end)
@@ -822,7 +1428,7 @@ defmodule Greenlight do
         %Flag{} = flag ->
           overrides =
             Map.new(flag.overrides, fn o ->
-              {{o.entity_type, o.entity_id}, o.enabled}
+              {{o.entity_type, o.entity_id}, %{enabled: o.enabled, payload: o.payload}}
             end)
 
           rollout_by =
@@ -831,6 +1437,7 @@ defmodule Greenlight do
           %{
             key: flag.key,
             enabled: flag.enabled,
+            payload: flag.payload,
             rollout_percentage: flag.rollout_percentage,
             rollout_by: rollout_by,
             rules: flag.rules || [],
@@ -863,26 +1470,47 @@ defmodule Greenlight do
   end
 
   defp evaluate_snapshot(flag_key, :not_found, _ctx) do
-    default =
-      case Map.get(Config.known_flags_by_key(), flag_key) do
-        %{default: val} -> val
-        _ -> false
-      end
-
-    {default, :default}
+    meta = Map.get(Config.known_flags_by_key(), flag_key)
+    default = (meta && meta.default) || false
+    payload = if default, do: meta && meta.payload, else: nil
+    {default, payload, :default}
   end
 
   defp evaluate_snapshot(flag_key, snapshot, ctx) do
     case match_override(snapshot.overrides, ctx) do
-      {:ok, entity_type, val} ->
-        {val, {:override, entity_type}}
+      {:ok, entity_type, %{enabled: val, payload: ov_payload}} ->
+        resolved_payload =
+          cond do
+            not val -> nil
+            not is_nil(ov_payload) -> ov_payload
+            true -> fallback_flag_payload(flag_key, snapshot.payload)
+          end
+
+        {val, resolved_payload, {:override, entity_type}}
 
       :none ->
-        if snapshot.enabled do
-          {true, :global}
-        else
-          evaluate_targeting(flag_key, snapshot, ctx)
-        end
+        {enabled, reason} =
+          if snapshot.enabled do
+            {true, :global}
+          else
+            evaluate_targeting(flag_key, snapshot, ctx)
+          end
+
+        resolved_payload =
+          if enabled, do: fallback_flag_payload(flag_key, snapshot.payload), else: nil
+
+        {enabled, resolved_payload, reason}
+    end
+  end
+
+  defp fallback_flag_payload(_flag_key, payload) when not is_nil(payload), do: payload
+
+  defp fallback_flag_payload(flag_key, nil), do: default_registered_payload(flag_key)
+
+  defp default_registered_payload(flag_key) do
+    case Map.get(Config.known_flags_by_key(), flag_key) do
+      %{payload: p} -> p
+      _ -> nil
     end
   end
 
@@ -1216,6 +1844,7 @@ defmodule Greenlight do
             entity_type: o.entity_type,
             entity_id: o.entity_id,
             enabled: o.enabled,
+            payload: o.payload,
             note: o.note,
             updated_at: o.updated_at,
             updated_by: o.updated_by,
@@ -1230,6 +1859,7 @@ defmodule Greenlight do
 
       delta = Map.get(local_deltas, flag.key, Stats.local_delta(flag.key))
       flag_stats = Stats.merge(flag, delta)
+      effective_payload = if is_nil(flag.payload) and meta, do: meta.payload, else: flag.payload
 
       base = %{
         id: flag.id,
@@ -1237,6 +1867,7 @@ defmodule Greenlight do
         description:
           if(flag.description in [nil, ""] and meta, do: meta.description, else: flag.description),
         enabled: flag.enabled,
+        payload: effective_payload,
         rollout_percentage: flag.rollout_percentage || 0,
         rollout_by: rollout_by,
         rules: flag.rules || [],
@@ -1292,6 +1923,172 @@ defmodule Greenlight do
     end)
   end
 
+  defp capture_flag_snapshot(flag_key) do
+    case from(f in Flag,
+           where: f.key == ^flag_key,
+           preload: [overrides: ^from(o in Override, order_by: [asc: o.entity_type, asc: o.entity_id])]
+         )
+         |> Config.repo().one() do
+      nil ->
+        nil
+
+      %Flag{} = f ->
+        %{
+          "key" => f.key,
+          "description" => f.description || "",
+          "enabled" => f.enabled,
+          "rollout_percentage" => f.rollout_percentage || 0,
+          "rollout_by" => f.rollout_by || Config.default_rollout_by(),
+          "rules" => f.rules || [],
+          "segment_keys" => f.segment_keys || [],
+          "payload" => f.payload,
+          "overrides" =>
+            Enum.map(f.overrides || [], fn o ->
+              %{
+                "entity_type" => o.entity_type,
+                "entity_id" => o.entity_id,
+                "enabled" => o.enabled,
+                "payload" => o.payload,
+                "note" => o.note,
+                "updated_by" => o.updated_by
+              }
+            end)
+        }
+    end
+  end
+
+  defp record_audit(_flag_key, _action, same, same, _opts), do: :noop
+
+  defp record_audit(flag_key, action, before_state, after_state, opts) do
+    actor = Keyword.get(opts, :actor) || Keyword.get(opts, :updated_by) || "system"
+    summary = Keyword.get(opts, :summary) || action
+
+    %AuditLog{}
+    |> AuditLog.changeset(%{
+      flag_key: flag_key,
+      action: action,
+      actor: actor,
+      summary: summary,
+      before_state: before_state,
+      after_state: after_state
+    })
+    |> Config.repo().insert()
+  end
+
+  defp infer_update_action(before_state, after_state) do
+    cond do
+      is_nil(before_state) ->
+        "flag_updated"
+
+      before_state["enabled"] != after_state["enabled"] ->
+        "global_toggled"
+
+      before_state["rollout_percentage"] != after_state["rollout_percentage"] or
+          before_state["rollout_by"] != after_state["rollout_by"] ->
+        "rollout_updated"
+
+      before_state["payload"] != after_state["payload"] ->
+        "payload_updated"
+
+      before_state["rules"] != after_state["rules"] ->
+        "rules_updated"
+
+      before_state["segment_keys"] != after_state["segment_keys"] ->
+        "segments_updated"
+
+      true ->
+        "flag_updated"
+    end
+  end
+
+  defp build_update_summary(nil, _after_state), do: "Updated flag"
+
+  defp build_update_summary(before_state, after_state) do
+    parts =
+      []
+      |> maybe_add_diff(
+        before_state["enabled"] != after_state["enabled"],
+        "Global #{if before_state["enabled"], do: "ON", else: "OFF"} → #{if after_state["enabled"], do: "ON", else: "OFF"}"
+      )
+      |> maybe_add_diff(
+        before_state["rollout_percentage"] != after_state["rollout_percentage"] or
+          before_state["rollout_by"] != after_state["rollout_by"],
+        "Rollout #{before_state["rollout_percentage"]}% → #{after_state["rollout_percentage"]}% (#{after_state["rollout_by"]})"
+      )
+      |> maybe_add_diff(
+        before_state["payload"] != after_state["payload"],
+        if(is_nil(after_state["payload"]), do: "Cleared default payload", else: "Updated default payload")
+      )
+      |> maybe_add_diff(
+        before_state["description"] != after_state["description"],
+        "Updated description"
+      )
+      |> maybe_add_diff(
+        before_state["segment_keys"] != after_state["segment_keys"],
+        "Updated segments"
+      )
+      |> maybe_add_diff(
+        before_state["rules"] != after_state["rules"],
+        "Updated targeting rules"
+      )
+
+    case Enum.reverse(parts) do
+      [] -> "Updated flag"
+      list -> Enum.join(list, " · ")
+    end
+  end
+
+  defp maybe_add_diff(acc, true, text), do: [text | acc]
+  defp maybe_add_diff(acc, false, _text), do: acc
+
+  defp build_audit_diff(nil, _after_state), do: ["Initial creation"]
+  defp build_audit_diff(_before_state, nil), do: ["Flag deleted"]
+
+  defp build_audit_diff(before_state, after_state) do
+    []
+    |> maybe_add_diff(
+      before_state["enabled"] != after_state["enabled"],
+      "enabled: #{before_state["enabled"]} → #{after_state["enabled"]}"
+    )
+    |> maybe_add_diff(
+      before_state["rollout_percentage"] != after_state["rollout_percentage"] or
+        before_state["rollout_by"] != after_state["rollout_by"],
+      "rollout: #{before_state["rollout_percentage"]}%/#{before_state["rollout_by"]} → #{after_state["rollout_percentage"]}%/#{after_state["rollout_by"]}"
+    )
+    |> maybe_add_diff(
+      before_state["payload"] != after_state["payload"],
+      "payload: #{format_short_json(before_state["payload"])} → #{format_short_json(after_state["payload"])}"
+    )
+    |> maybe_add_diff(
+      before_state["segment_keys"] != after_state["segment_keys"],
+      "segments: #{length(before_state["segment_keys"] || [])} → #{length(after_state["segment_keys"] || [])}"
+    )
+    |> maybe_add_diff(
+      before_state["rules"] != after_state["rules"],
+      "rules: #{length(before_state["rules"] || [])} → #{length(after_state["rules"] || [])}"
+    )
+    |> maybe_add_diff(
+      before_state["overrides"] != after_state["overrides"],
+      "overrides: #{length(before_state["overrides"] || [])} → #{length(after_state["overrides"] || [])}"
+    )
+    |> maybe_add_diff(
+      before_state["description"] != after_state["description"],
+      "description changed"
+    )
+    |> Enum.reverse()
+  end
+
+  defp format_short_json(nil), do: "null"
+
+  defp format_short_json(val) do
+    str = Jason.encode!(val)
+    if String.length(str) > 48, do: String.slice(str, 0, 45) <> "…", else: str
+  end
+
+  defp truncate_id(id) when is_binary(id) do
+    if String.length(id) > 12, do: String.slice(id, 0, 8) <> "…", else: id
+  end
+
   defp normalize_key(key) when is_atom(key), do: Atom.to_string(key)
   defp normalize_key(key) when is_binary(key), do: key |> String.trim() |> String.downcase()
 
@@ -1311,6 +2108,7 @@ defmodule Greenlight do
 
   defp broadcast_change(cache_key) do
     Cache.invalidate(cache_key)
+    maybe_pg_notify(cache_key)
     topic = Config.topic()
     msg = {:greenlight_updated, cache_key}
 
@@ -1323,6 +2121,24 @@ defmodule Greenlight do
 
       true ->
         :ok
+    end
+
+    :ok
+  end
+
+  defp maybe_pg_notify(cache_key) do
+    if Config.pg_notify?() do
+      try do
+        repo = Config.repo()
+
+        if Keyword.get(repo.config(), :pool) != Ecto.Adapters.SQL.Sandbox do
+          channel = Config.pg_notify_channel()
+          payload = Cache.encode_notify_payload(cache_key)
+          repo.query("SELECT pg_notify($1, $2)", [channel, payload])
+        end
+      rescue
+        _ -> :ok
+      end
     end
 
     :ok

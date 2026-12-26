@@ -1,11 +1,15 @@
 defmodule Greenlight.MCPToken do
   @moduledoc """
-  Time-bounded, flag-scoped MCP agent lease.
+  Time-bounded, flag- and tool-scoped MCP agent lease.
 
-  Stores only the SHA-256 hash of the token (never the raw secret), its allowed
-  permission tiers (`"read"`, `"write"`, `"admin"`), optional flag scope
-  (`allowed_flags`, where `[]` means all flags), `expires_at`, and `revoked_at`
-  for instant 1-click revocation.
+  Supports two zero-leak modes:
+    * **Header-only Bearer Lease** (`session_id_hash: nil`, `approved_at: <now>`) —
+      minted by an admin in `/admin/flags` for headless/autonomous agents via
+      `Authorization: Bearer gl_lease_...`. Only the SHA-256 hash is stored.
+    * **Session-Bound Browser Approval** (`session_id_hash: sha256(Mcp-Session-Id)`) —
+      requested by an agent via `request_elevation` (`approved_at: nil` → `:pending`),
+      then approved in `/admin/flags` by an authenticated admin. No raw secret
+      token is ever created or placed in the LLM context.
   """
 
   use Ecto.Schema
@@ -22,6 +26,12 @@ defmodule Greenlight.MCPToken do
     field :token_hash, :string
     field :permissions, {:array, :string}, default: ["read"]
     field :allowed_flags, {:array, :string}, default: []
+    field :allowed_tools, {:array, :string}, default: []
+    field :allow_entity_search, :boolean, default: true
+    field :session_id_hash, :string
+    field :approved_at, :utc_datetime
+    field :requested_ttl_minutes, :integer
+    field :reason, :string
     field :expires_at, :utc_datetime
     field :revoked_at, :utc_datetime
     field :last_used_at, :utc_datetime
@@ -42,6 +52,12 @@ defmodule Greenlight.MCPToken do
       :token_hash,
       :permissions,
       :allowed_flags,
+      :allowed_tools,
+      :allow_entity_search,
+      :session_id_hash,
+      :approved_at,
+      :requested_ttl_minutes,
+      :reason,
       :expires_at,
       :revoked_at,
       :last_used_at,
@@ -49,11 +65,27 @@ defmodule Greenlight.MCPToken do
     ])
     |> normalize_label()
     |> normalize_permissions()
-    |> normalize_allowed_flags()
+    |> normalize_string_list(:allowed_flags)
+    |> normalize_string_list(:allowed_tools)
     |> validate_required([:label, :token_prefix, :token_hash, :permissions, :expires_at])
     |> validate_length(:label, min: 1, max: 100)
+    |> validate_length(:reason, max: 500)
     |> validate_permissions()
     |> unique_constraint(:token_hash)
+  end
+
+  def active?(%__MODULE__{} = token, now \\ DateTime.utc_now()) do
+    status(token, now) == :active
+  end
+
+  def status(%__MODULE__{revoked_at: revoked_at}, _now) when not is_nil(revoked_at), do: :revoked
+
+  def status(%__MODULE__{approved_at: nil, expires_at: expires_at}, now) do
+    if DateTime.compare(now, expires_at) == :lt, do: :pending, else: :expired
+  end
+
+  def status(%__MODULE__{expires_at: expires_at}, now) do
+    if DateTime.compare(now, expires_at) == :lt, do: :active, else: :expired
   end
 
   defp stringify_list_attrs(attrs) when is_map(attrs) do
@@ -62,6 +94,8 @@ defmodule Greenlight.MCPToken do
     |> stringify_list_key("permissions")
     |> stringify_list_key(:allowed_flags)
     |> stringify_list_key("allowed_flags")
+    |> stringify_list_key(:allowed_tools)
+    |> stringify_list_key("allowed_tools")
   end
 
   defp stringify_list_attrs(attrs), do: attrs
@@ -74,16 +108,6 @@ defmodule Greenlight.MCPToken do
       _ ->
         attrs
     end
-  end
-
-  def active?(%__MODULE__{revoked_at: revoked_at, expires_at: expires_at}, now \\ DateTime.utc_now()) do
-    is_nil(revoked_at) and DateTime.compare(now, expires_at) == :lt
-  end
-
-  def status(%__MODULE__{revoked_at: revoked_at}, _now) when not is_nil(revoked_at), do: :revoked
-
-  def status(%__MODULE__{expires_at: expires_at}, now) do
-    if DateTime.compare(now, expires_at) == :lt, do: :active, else: :expired
   end
 
   defp normalize_label(changeset) do
@@ -117,22 +141,22 @@ defmodule Greenlight.MCPToken do
     end
   end
 
-  defp normalize_allowed_flags(changeset) do
-    case fetch_change(changeset, :allowed_flags) do
+  defp normalize_string_list(changeset, field) do
+    case fetch_change(changeset, field) do
       :error ->
         changeset
 
       {:ok, nil} ->
-        put_change(changeset, :allowed_flags, [])
+        put_change(changeset, field, [])
 
-      {:ok, flags} when is_list(flags) ->
+      {:ok, items} when is_list(items) ->
         normalized =
-          flags
+          items
           |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.downcase()))
           |> Enum.reject(&(&1 == ""))
           |> Enum.uniq()
 
-        put_change(changeset, :allowed_flags, normalized)
+        put_change(changeset, field, normalized)
 
       _ ->
         changeset

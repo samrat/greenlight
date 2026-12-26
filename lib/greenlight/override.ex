@@ -16,6 +16,7 @@ defmodule Greenlight.Override do
     field :entity_type, :string
     field :entity_id, :string
     field :enabled, :boolean
+    field :payload, Greenlight.Types.JSON
     field :note, :string
     field :updated_by, :string
 
@@ -26,7 +27,7 @@ defmodule Greenlight.Override do
 
   def changeset(override, attrs) do
     override
-    |> cast(attrs, [:flag_id, :entity_type, :entity_id, :enabled, :note, :updated_by])
+    |> cast(attrs, [:flag_id, :entity_type, :entity_id, :enabled, :payload, :note, :updated_by])
     |> normalize_entity_type()
     |> normalize_entity_id()
     |> normalize_string(:note)

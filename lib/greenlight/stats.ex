@@ -17,6 +17,7 @@ defmodule Greenlight.Stats do
 
   @table :greenlight_stats
   @stale_global_days 14
+  @max_tracked_keys 1_000
 
   def table, do: @table
 
@@ -39,14 +40,19 @@ defmodule Greenlight.Stats do
     result_pos = if result, do: 3, else: 4
 
     try do
-      :ets.update_counter(
-        @table,
-        flag_key,
-        [{2, 1}, {result_pos, 1}],
-        {flag_key, 0, 0, 0, now}
-      )
+      within_cap? =
+        :ets.member(@table, flag_key) or :ets.info(@table, :size) < @max_tracked_keys
 
-      :ets.update_element(@table, flag_key, {5, now})
+      if within_cap? do
+        :ets.update_counter(
+          @table,
+          flag_key,
+          [{2, 1}, {result_pos, 1}],
+          {flag_key, 0, 0, 0, now}
+        )
+
+        :ets.update_element(@table, flag_key, {5, now})
+      end
     rescue
       ArgumentError -> :ok
     end
@@ -251,7 +257,13 @@ defmodule Greenlight.Stats do
           end
 
         true ->
-          # Unknown/unregistered key with no DB row — discard cleanly
+          # Unknown/unregistered key with no DB row — evict from ETS cleanly
+          try do
+            :ets.delete(@table, flag_key)
+          rescue
+            ArgumentError -> :ok
+          end
+
           :ok
       end
     rescue

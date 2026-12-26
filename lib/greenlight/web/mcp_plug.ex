@@ -1,26 +1,21 @@
 defmodule Greenlight.Web.MCPPlug do
   @moduledoc """
   Zero-dependency Streamable HTTP MCP (Model Context Protocol, JSON-RPC 2.0)
-  Plug for `Greenlight`, supporting both static bearer tokens and time-bounded,
-  flag-scoped Agent Leases (`Greenlight.MCPToken`).
+  Plug for `Greenlight`, supporting:
+
+    * **Header-only Bearer Leases** (`Authorization: Bearer gl_lease_...`) for
+      autonomous/headless agents, scoped by flag, tool allowlist, PII search,
+      and expiration.
+    * **Session-Bound Out-of-Band Browser Approval** (`Mcp-Session-Id` +
+      `request_elevation` → admin clicks **Approve** in `/admin/flags`) so
+      interactive chat sessions can elevate temporarily without any secret
+      ever entering the LLM prompt or transcript.
 
   ## Permission Tiers
 
     * `:read` (default) — Read-only inspection, evaluation debugging, entity search, and AST audit.
     * `:write` — Per-entity Allow/Deny overrides and segment membership changes.
-    * `:admin` — Global toggles, creating flags, attaching segments, rules, and rollouts.
-
-  Auth plugs can dynamically override per-request permissions, flag scope, and
-  actor attribution via `conn.assigns`:
-
-      conn
-      |> Plug.Conn.assign(:greenlight_mcp_permissions, [:read, :write])
-      |> Plug.Conn.assign(:greenlight_mcp_allowed_flags, ["new_editor"])
-      |> Plug.Conn.assign(:greenlight_mcp_actor, "mcp:Rollout Agent")
-
-  Callers connected with a permanent `:read`-only MCP connection can also pass a
-  short-lived `"lease_token": "gl_lease_..."` inside any tool call's `arguments`
-  for zero-reconnect, time-bounded elevation.
+    * `:admin` — Global toggles, creating flags, payloads, attaching segments, rules, rollouts, and rollbacks.
   """
 
   @behaviour Plug
@@ -31,47 +26,99 @@ defmodule Greenlight.Web.MCPPlug do
   @supported_protocol_versions ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
   @server_name "greenlight"
   @server_version "0.1.0"
+  @max_body_bytes 262_144
+  @mutating_tools ~w(set_override delete_override add_segment_member remove_segment_member create_flag set_global set_payload rollback_flag attach_segment detach_segment add_rule set_rollout)
+
+  def mutating_tools, do: @mutating_tools
 
   @impl Plug
   def init(opts) do
     %{
       permissions: opts |> Keyword.get(:permissions, [:read]) |> normalize_permissions(),
       allowed_flags: opts |> Keyword.get(:allowed_flags, []) |> normalize_flag_list(),
-      actor: Keyword.get(opts, :actor, "mcp")
+      allowed_tools: opts |> Keyword.get(:allowed_tools, []) |> normalize_flag_list(),
+      allow_entity_search: Keyword.get(opts, :allow_entity_search, true),
+      actor: Keyword.get(opts, :actor, "mcp"),
+      allow_unauthenticated: Keyword.get(opts, :allow_unauthenticated, false),
+      allowed_origins: Keyword.get(opts, :allowed_origins, []),
+      dashboard_path: Keyword.get(opts, :dashboard_path, "/admin/flags")
     }
   end
 
   @impl Plug
   def call(%Plug.Conn{method: "POST"} = conn, opts) do
-    permissions =
-      case conn.assigns[:greenlight_mcp_permissions] do
-        list when is_list(list) -> normalize_permissions(list)
-        _ -> opts.permissions
+    with :ok <- verify_auth_present(conn, opts),
+         :ok <- verify_origin(conn, opts),
+         :ok <- verify_json_content_type(conn) do
+      permissions =
+        case conn.assigns[:greenlight_mcp_permissions] do
+          list when is_list(list) -> normalize_permissions(list)
+          _ -> opts.permissions
+        end
+
+      allowed_flags =
+        case conn.assigns[:greenlight_mcp_allowed_flags] do
+          list when is_list(list) -> normalize_flag_list(list)
+          _ -> opts.allowed_flags
+        end
+
+      allowed_tools =
+        case conn.assigns[:greenlight_mcp_allowed_tools] do
+          list when is_list(list) -> normalize_flag_list(list)
+          _ -> opts.allowed_tools
+        end
+
+      allow_entity_search =
+        case Map.fetch(conn.assigns, :greenlight_mcp_allow_entity_search) do
+          {:ok, val} when is_boolean(val) -> val
+          _ -> opts.allow_entity_search
+        end
+
+      actor =
+        case conn.assigns[:greenlight_mcp_actor] do
+          val when is_binary(val) and val != "" -> val
+          _ -> opts.actor
+        end
+
+      session_id =
+        case get_req_header(conn, "mcp-session-id") do
+          [sid | _] when is_binary(sid) and sid != "" -> String.trim(sid)
+          _ -> nil
+        end
+
+      session_lease =
+        case Greenlight.verify_mcp_session(session_id) do
+          {:ok, lease} -> lease
+          :none -> nil
+        end
+
+      base_ctx = %{
+        permissions: permissions,
+        allowed_flags: allowed_flags,
+        allowed_tools: allowed_tools,
+        allow_entity_search: allow_entity_search,
+        actor: actor,
+        session_id: session_id,
+        dashboard_path: opts.dashboard_path,
+        session_lease: session_lease
+      }
+
+      case read_json_body(conn) do
+        {:ok, %{"jsonrpc" => "2.0", "method" => method} = req, conn} ->
+          handle_rpc(conn, method, Map.get(req, "params") || %{}, Map.get(req, "id"), base_ctx)
+
+        {:ok, _other, conn} ->
+          send_rpc_error(conn, nil, -32600, "Invalid Request: expected JSON-RPC 2.0 object")
+
+        {:error, :too_large, conn} ->
+          send_http_error(conn, 413, "Request body exceeds maximum size")
+
+        {:error, conn} ->
+          send_rpc_error(conn, nil, -32700, "Parse error: invalid JSON body")
       end
-
-    allowed_flags =
-      case conn.assigns[:greenlight_mcp_allowed_flags] do
-        list when is_list(list) -> normalize_flag_list(list)
-        _ -> opts.allowed_flags
-      end
-
-    actor =
-      case conn.assigns[:greenlight_mcp_actor] do
-        val when is_binary(val) and val != "" -> val
-        _ -> opts.actor
-      end
-
-    ctx = %{permissions: permissions, allowed_flags: allowed_flags, actor: actor}
-
-    case read_json_body(conn) do
-      {:ok, %{"jsonrpc" => "2.0", "method" => method} = req, conn} ->
-        handle_rpc(conn, method, Map.get(req, "params") || %{}, Map.get(req, "id"), ctx)
-
-      {:ok, _other, conn} ->
-        send_rpc_error(conn, nil, -32600, "Invalid Request: expected JSON-RPC 2.0 object")
-
-      {:error, conn} ->
-        send_rpc_error(conn, nil, -32700, "Parse error: invalid JSON body")
+    else
+      {:error, status, msg} ->
+        send_http_error(conn, status, msg)
     end
   end
 
@@ -80,6 +127,63 @@ defmodule Greenlight.Web.MCPPlug do
     |> put_resp_header("allow", "POST")
     |> put_resp_content_type("application/json")
     |> send_resp(405, Jason.encode!(%{error: "Method not allowed; use POST for MCP JSON-RPC"}))
+    |> halt()
+  end
+
+  defp verify_auth_present(conn, opts) do
+    authenticated? =
+      opts.allow_unauthenticated or
+        is_list(conn.assigns[:greenlight_mcp_permissions]) or
+        conn.assigns[:greenlight_mcp_auth_verified] == true
+
+    if authenticated? do
+      :ok
+    else
+      {:error, 403,
+       "Greenlight MCP endpoint failed closed: mount behind an auth plug that assigns :greenlight_mcp_permissions (or pass allow_unauthenticated: true)"}
+    end
+  end
+
+  defp verify_origin(conn, opts) do
+    case get_req_header(conn, "origin") do
+      [] ->
+        :ok
+
+      [origin | _] ->
+        origin_host = origin |> URI.parse() |> Map.get(:host)
+
+        allowed? =
+          origin in opts.allowed_origins or
+            (is_binary(origin_host) and origin_host == conn.host)
+
+        if allowed? do
+          :ok
+        else
+          {:error, 403, "Forbidden: cross-origin MCP request rejected"}
+        end
+    end
+  end
+
+  defp verify_json_content_type(conn) do
+    case get_req_header(conn, "content-type") do
+      [ct | _] ->
+        media_type = ct |> String.split(";", parts: 2) |> hd() |> String.trim() |> String.downcase()
+
+        if media_type == "application/json" do
+          :ok
+        else
+          {:error, 415, "Unsupported Media Type: expected Content-Type: application/json"}
+        end
+
+      [] ->
+        {:error, 415, "Unsupported Media Type: missing Content-Type: application/json"}
+    end
+  end
+
+  defp send_http_error(conn, status, msg) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(%{error: msg}))
     |> halt()
   end
 
@@ -93,7 +197,7 @@ defmodule Greenlight.Web.MCPPlug do
     |> halt()
   end
 
-  defp handle_rpc(conn, "initialize", params, id, _ctx) do
+  defp handle_rpc(conn, "initialize", params, id, ctx) do
     requested = Map.get(params, "protocolVersion")
 
     negotiated =
@@ -101,43 +205,46 @@ defmodule Greenlight.Web.MCPPlug do
         do: requested,
         else: @default_protocol_version
 
+    session_id =
+      ctx.session_id ||
+        "gl_sess_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+
     result = %{
       protocolVersion: negotiated,
       capabilities: %{tools: %{}},
       serverInfo: %{name: @server_name, version: @server_version}
     }
 
-    send_rpc_result(conn, id, result)
+    conn
+    |> put_resp_header("mcp-session-id", session_id)
+    |> send_rpc_result(id, result)
   end
 
   defp handle_rpc(conn, "ping", _params, id, _ctx) do
     send_rpc_result(conn, id, %{})
   end
 
-  defp handle_rpc(conn, "tools/list", _params, id, %{permissions: permissions}) do
+  defp handle_rpc(conn, "tools/list", _params, id, base_ctx) do
     tools =
       all_tools()
-      |> Enum.filter(&(&1.tier in permissions))
+      |> Enum.filter(fn tool ->
+        tool_visible?(tool, base_ctx) or
+          (base_ctx.session_lease != nil and tool_visible?(tool, base_ctx.session_lease))
+      end)
       |> Enum.map(&Map.take(&1, [:name, :description, :inputSchema]))
 
     send_rpc_result(conn, id, %{tools: tools})
   end
 
   defp handle_rpc(conn, "tools/call", %{"name" => name} = params, id, base_ctx) do
-    raw_args = Map.get(params, "arguments") || %{}
+    args = Map.get(params, "arguments") || %{}
 
     with {:ok, tool} <- find_tool(name),
-         {:ok, ctx, args} <- maybe_apply_lease_token(base_ctx, raw_args),
-         :ok <- check_permission(tool, ctx),
-         :ok <- check_flag_scope(tool, args, ctx) do
-      execute_and_respond(conn, id, tool, args, ctx)
+         {:ok, effective_ctx} <- authorize_tool_call(tool, args, base_ctx) do
+      execute_and_respond(conn, id, tool, args, Map.put(effective_ctx, :conn, conn))
     else
       {:error, :unknown_tool} ->
         send_rpc_error(conn, id, -32601, "Unknown tool: #{name}")
-
-      {:error, :lease_invalid, reason} ->
-        emit_telemetry(name, :lease, base_ctx.actor, :unauthorized)
-        send_rpc_error(conn, id, -32001, "Invalid lease_token: #{reason}")
 
       {:error, :forbidden, tier} ->
         emit_telemetry(name, tier, base_ctx.actor, :forbidden)
@@ -146,7 +253,7 @@ defmodule Greenlight.Web.MCPPlug do
           conn,
           id,
           -32001,
-          "Permission denied: tool #{name} requires :#{tier} permission"
+          "Permission denied: tool #{name} requires :#{tier} permission (use request_elevation for out-of-band browser approval)"
         )
 
       {:error, :out_of_scope, msg} ->
@@ -174,36 +281,112 @@ defmodule Greenlight.Web.MCPPlug do
     end
   end
 
-  defp maybe_apply_lease_token(_ctx, %{"lease_token" => raw_token} = args)
-       when is_binary(raw_token) and raw_token != "" do
-    clean_args = Map.delete(args, "lease_token")
+  defp tool_visible?(tool, ctx) do
+    tool.tier in ctx.permissions and
+      check_tool_allowlist(tool, ctx) == :ok and
+      check_entity_search(tool, ctx) == :ok
+  end
 
-    case Greenlight.verify_mcp_token(String.trim(raw_token)) do
-      {:ok, lease} ->
-        elevated_ctx = %{
-          permissions: lease.permissions,
-          allowed_flags: lease.allowed_flags,
-          actor: lease.actor
-        }
+  defp authorize_tool_call(tool, args, base_ctx) do
+    case base_ctx.session_lease do
+      nil ->
+        case authorize_against_ctx(tool, args, base_ctx) do
+          :ok -> {:ok, base_ctx}
+          err -> err
+        end
 
-        {:ok, elevated_ctx, clean_args}
+      lease ->
+        merged_lease =
+          lease
+          |> Map.put(:session_id, base_ctx.session_id)
+          |> Map.put(:dashboard_path, base_ctx.dashboard_path)
 
-      {:error, reason} ->
-        {:error, :lease_invalid, reason}
+        case authorize_against_ctx(tool, args, merged_lease) do
+          :ok ->
+            {:ok, merged_lease}
+
+          lease_err ->
+            case authorize_against_ctx(tool, args, base_ctx) do
+              :ok -> {:ok, base_ctx}
+              base_err -> if match?({:error, :out_of_scope, _}, lease_err), do: lease_err, else: base_err
+            end
+        end
     end
   end
 
-  defp maybe_apply_lease_token(ctx, args), do: {:ok, ctx, args}
+  defp authorize_against_ctx(tool, args, ctx) do
+    with :ok <- check_permission(tool, ctx),
+         :ok <- check_tool_allowlist(tool, ctx),
+         :ok <- check_entity_search(tool, ctx),
+         :ok <- check_flag_scope(tool, args, ctx) do
+      :ok
+    end
+  end
 
   defp check_permission(%{tier: tier}, %{permissions: permissions}) do
     if tier in permissions, do: :ok, else: {:error, :forbidden, tier}
   end
+
+  defp check_tool_allowlist(%{tier: :read}, _ctx), do: :ok
+  defp check_tool_allowlist(_tool, %{allowed_tools: []}), do: :ok
+
+  defp check_tool_allowlist(%{name: name}, %{allowed_tools: allowed}) do
+    if name in allowed do
+      :ok
+    else
+      {:error, :out_of_scope,
+       "Tool denied: lease is restricted to mutating tools [#{Enum.join(allowed, ", ")}] (requested #{inspect(name)})"}
+    end
+  end
+
+  defp check_entity_search(%{name: name}, %{allow_entity_search: false})
+       when name in ["search_entities", "flags_for_entity"] do
+    {:error, :out_of_scope,
+     "Scope denied: lease does not permit customer entity/PII search (#{name})"}
+  end
+
+  defp check_entity_search(_tool, _ctx), do: :ok
 
   defp check_flag_scope(_tool, _args, %{allowed_flags: []}), do: :ok
 
   defp check_flag_scope(%{name: "create_flag"}, _args, %{allowed_flags: allowed}) do
     {:error, :out_of_scope,
      "Scope denied: lease is restricted to existing flags [#{Enum.join(allowed, ", ")}] and cannot create new flags"}
+  end
+
+  defp check_flag_scope(%{name: name}, %{"segment" => seg}, %{allowed_flags: allowed})
+       when name in ["add_segment_member", "remove_segment_member"] and is_binary(seg) do
+    case Greenlight.get_segment(seg) do
+      nil ->
+        {:error, :out_of_scope,
+         "Scope denied: flag-scoped lease cannot mutate unknown segment #{inspect(seg)}"}
+
+      %{flag_keys: flag_keys} ->
+        if flag_keys != [] and Enum.all?(flag_keys, &(&1 in allowed)) do
+          :ok
+        else
+          {:error, :out_of_scope,
+           "Scope denied: segment #{inspect(seg)} is shared or not exclusively attached to lease flags [#{Enum.join(allowed, ", ")}]"}
+        end
+    end
+  end
+
+  defp check_flag_scope(%{name: "rollback_flag"}, %{"audit_log_id" => id}, %{
+         allowed_flags: allowed
+       })
+       when is_binary(id) do
+    case Greenlight.get_audit_log(id) do
+      nil ->
+        :ok
+
+      %{flag_key: flag_key} ->
+        if flag_key in allowed do
+          :ok
+        else
+          {:error, :out_of_scope,
+           "Scope denied: lease is restricted to flags [#{Enum.join(allowed, ", ")}] (audit log belongs to #{inspect(flag_key)})"}
+        end
+    end
   end
 
   defp check_flag_scope(_tool, %{"flag" => flag}, %{allowed_flags: allowed})
@@ -257,6 +440,7 @@ defmodule Greenlight.Web.MCPPlug do
           key: f.key,
           description: f.description,
           enabled: f.enabled,
+          payload: f.payload,
           registered: f.registered?,
           rollout_percentage: f.rollout_percentage,
           rollout_by: f.rollout_by,
@@ -282,6 +466,7 @@ defmodule Greenlight.Web.MCPPlug do
            key: f.key,
            description: f.description,
            enabled: f.enabled,
+           payload: f.payload,
            registered: f.registered?,
            rollout_percentage: f.rollout_percentage,
            rollout_by: f.rollout_by,
@@ -296,6 +481,7 @@ defmodule Greenlight.Web.MCPPlug do
                  entity_id: o.entity_id,
                  label: o.entity.label,
                  enabled: o.enabled,
+                 payload: o.payload,
                  note: o.note,
                  updated_by: o.updated_by
                }
@@ -312,12 +498,13 @@ defmodule Greenlight.Web.MCPPlug do
       |> Enum.map(fn {type, id} -> {"#{type}_id", id} end)
       |> Keyword.put(:track, false)
 
-    {enabled?, reason} = Greenlight.evaluate(flag_key, opts)
+    {enabled?, resolved_payload, reason} = Greenlight.evaluate_payload(flag_key, opts)
 
     {:ok,
      %{
        flag: to_string(flag_key),
        enabled: enabled?,
+       payload: resolved_payload,
        reason: Greenlight.format_reason(reason)
      }}
   end
@@ -347,11 +534,12 @@ defmodule Greenlight.Web.MCPPlug do
                %{
                  key: r.flag.key,
                  effective_enabled: r.effective_enabled,
+                 effective_payload: r.effective_payload,
                  reason: Greenlight.format_reason(r.reason),
                  direct_override:
                    case r.override do
                      nil -> nil
-                     o -> %{enabled: o.enabled, note: o.note}
+                     o -> %{enabled: o.enabled, payload: o.payload, note: o.note}
                    end
                }
              end)
@@ -362,16 +550,26 @@ defmodule Greenlight.Web.MCPPlug do
     end
   end
 
-  defp run_tool("list_segments", _args, _ctx) do
+  defp run_tool("list_segments", _args, %{allowed_flags: allowed}) do
     segments =
       Greenlight.list_segments()
+      |> then(fn list ->
+        if allowed == [] do
+          list
+        else
+          Enum.filter(list, fn s -> Enum.any?(s.flag_keys, &(&1 in allowed)) end)
+        end
+      end)
       |> Enum.map(fn s ->
+        visible_flags =
+          if allowed == [], do: s.flag_keys, else: Enum.filter(s.flag_keys, &(&1 in allowed))
+
         %{
           key: s.key,
           name: s.name,
           description: s.description,
           rules: s.rules,
-          flag_keys: s.flag_keys,
+          flag_keys: visible_flags,
           members:
             Enum.map(s.members, fn m ->
               %{entity_type: m.entity_type, entity_id: m.entity_id, label: m.entity.label}
@@ -383,14 +581,108 @@ defmodule Greenlight.Web.MCPPlug do
   end
 
   defp run_tool("audit_flags", args, _ctx) do
-    paths =
+    raw_paths =
       case Map.get(args, "paths") do
-        list when is_list(list) and list != [] -> Enum.map(list, &to_string/1)
+        list when is_list(list) and list != [] -> list
         _ -> ["lib"]
       end
 
-    report = Greenlight.Audit.run(paths: paths, include_db: true)
-    {:ok, Map.take(report, [:active, :unregistered, :stale])}
+    case Greenlight.Audit.validate_mcp_paths(raw_paths) do
+      {:ok, safe_paths} ->
+        report = Greenlight.Audit.run(paths: safe_paths, include_db: true)
+        {:ok, Map.take(report, [:active, :unregistered, :stale])}
+
+      {:error, msg} ->
+        {:error, msg}
+    end
+  end
+
+  defp run_tool("list_audit_logs", args, %{allowed_flags: allowed}) do
+    flag = Map.get(args, "flag")
+    limit = clamp_limit(Map.get(args, "limit", 20))
+
+    entries =
+      Greenlight.list_audit_logs(flag: flag, allowed_flags: allowed, limit: limit)
+      |> Enum.map(fn e ->
+        %{
+          id: e.id,
+          flag_key: e.flag_key,
+          action: e.action,
+          actor: e.actor,
+          summary: e.summary,
+          diff: e.diff,
+          can_rollback: e.can_rollback?,
+          inserted_at: DateTime.to_iso8601(e.inserted_at)
+        }
+      end)
+
+    {:ok, %{audit_logs: entries}}
+  end
+
+  defp run_tool("request_elevation", args, %{
+         session_id: session_id,
+         dashboard_path: dashboard_path,
+         conn: conn
+       }) do
+    if not is_binary(session_id) or session_id == "" do
+      {:error,
+       "Session elevation requires an Mcp-Session-Id header from initialize. Re-initialize the MCP session or use an Authorization: Bearer gl_lease_... header."}
+    else
+      access = Map.get(args, "access", "write")
+
+      perms =
+        case access do
+          "admin" -> ["read", "write", "admin"]
+          _ -> ["read", "write"]
+        end
+
+      allowed_flags =
+        case Map.get(args, "flag") do
+          flag when is_binary(flag) and flag != "" -> [flag]
+          _ -> []
+        end
+
+      allowed_tools =
+        case Map.get(args, "tools") do
+          list when is_list(list) -> Enum.map(list, &to_string/1)
+          _ -> []
+        end
+
+      reason = Map.get(args, "reason") || "Requested temporary MCP elevation"
+      ttl = Map.get(args, "ttl_minutes") || 60
+      label = Map.get(args, "label") || "MCP Session Elevation"
+
+      attrs = %{
+        label: label,
+        permissions: perms,
+        allowed_flags: allowed_flags,
+        allowed_tools: allowed_tools,
+        allow_entity_search: Map.get(args, "allow_entity_search", false),
+        ttl_minutes: ttl,
+        reason: reason
+      }
+
+      case Greenlight.request_session_elevation(session_id, attrs) do
+        {:ok, record} ->
+          approval_url = build_approval_url(conn, dashboard_path, record.id)
+
+          {:ok,
+           %{
+             status: "pending_approval",
+             request_id: record.id,
+             approval_url: approval_url,
+             expires_in_minutes: 15,
+             requested_ttl_minutes: record.requested_ttl_minutes,
+             allowed_flags: record.allowed_flags,
+             allowed_tools: record.allowed_tools,
+             message:
+               "Ask an admin to open approval_url in their browser and click Approve. Once approved, this MCP session is elevated automatically — no token needs to be pasted into chat."
+           }}
+
+        {:error, cs} ->
+          {:error, format_changeset_error(cs)}
+      end
+    end
   end
 
   # --- :write ---
@@ -406,9 +698,15 @@ defmodule Greenlight.Web.MCPPlug do
          %{actor: actor}
        )
        when is_boolean(enabled) do
-    note = Map.get(args, "note")
+    opts =
+      [note: Map.get(args, "note"), updated_by: actor, actor: actor]
+      |> then(fn list ->
+        if Map.has_key?(args, "payload"),
+          do: Keyword.put(list, :payload, Map.get(args, "payload")),
+          else: list
+      end)
 
-    case Greenlight.set_override(flag, type, id, enabled, note: note, updated_by: actor) do
+    case Greenlight.set_override(flag, type, id, enabled, opts) do
       {:ok, o} ->
         {:ok,
          %{
@@ -416,6 +714,7 @@ defmodule Greenlight.Web.MCPPlug do
            entity_type: o.entity_type,
            entity_id: o.entity_id,
            enabled: o.enabled,
+           payload: o.payload,
            note: o.note,
            updated_by: o.updated_by
          }}
@@ -428,9 +727,9 @@ defmodule Greenlight.Web.MCPPlug do
   defp run_tool(
          "delete_override",
          %{"flag" => flag, "entity_type" => type, "entity_id" => id},
-         _ctx
+         %{actor: actor}
        ) do
-    {:ok, count} = Greenlight.delete_override(flag, type, id)
+    {:ok, count} = Greenlight.delete_override(flag, type, id, actor: actor)
     {:ok, %{flag: to_string(flag), entity_type: type, entity_id: to_string(id), deleted: count}}
   end
 
@@ -460,32 +759,80 @@ defmodule Greenlight.Web.MCPPlug do
 
   # --- :admin ---
 
-  defp run_tool("create_flag", %{"key" => key} = args, _ctx) do
-    attrs = %{key: key, description: Map.get(args, "description", ""), enabled: false}
+  defp run_tool("create_flag", %{"key" => key} = args, %{actor: actor}) do
+    attrs = %{
+      key: key,
+      description: Map.get(args, "description", ""),
+      enabled: false,
+      payload: Map.get(args, "payload")
+    }
 
-    case Greenlight.create_flag(attrs) do
-      {:ok, flag} -> {:ok, %{key: flag.key, description: flag.description, enabled: flag.enabled}}
-      {:error, cs} -> {:error, format_changeset_error(cs)}
+    case Greenlight.create_flag(attrs, actor: actor) do
+      {:ok, flag} ->
+        {:ok,
+         %{
+           key: flag.key,
+           description: flag.description,
+           enabled: flag.enabled,
+           payload: flag.payload
+         }}
+
+      {:error, cs} ->
+        {:error, format_changeset_error(cs)}
     end
   end
 
-  defp run_tool("set_global", %{"flag" => flag, "enabled" => enabled}, _ctx)
+  defp run_tool("set_global", %{"flag" => flag, "enabled" => enabled}, %{actor: actor})
        when is_boolean(enabled) do
-    case Greenlight.set_global(flag, enabled) do
+    case Greenlight.set_global(flag, enabled, actor: actor) do
       {:ok, updated} -> {:ok, %{flag: updated.key, enabled: updated.enabled}}
       {:error, cs} -> {:error, format_changeset_error(cs)}
     end
   end
 
-  defp run_tool("attach_segment", %{"flag" => flag, "segment" => seg}, _ctx) do
-    case Greenlight.attach_segment(flag, seg) do
+  defp run_tool("set_payload", %{"flag" => flag} = args, %{actor: actor}) do
+    payload_val = Map.get(args, "payload")
+
+    case Greenlight.set_payload(flag, payload_val, actor: actor) do
+      {:ok, updated} -> {:ok, %{flag: updated.key, payload: updated.payload}}
+      {:error, cs} -> {:error, format_changeset_error(cs)}
+    end
+  end
+
+  defp run_tool("rollback_flag", %{"audit_log_id" => id}, %{actor: actor})
+       when is_binary(id) do
+    case Greenlight.rollback_flag(id, actor: actor) do
+      {:ok, restored} ->
+        {:ok,
+         %{
+           flag: restored.key,
+           enabled: restored.enabled,
+           rollout_percentage: restored.rollout_percentage,
+           rollout_by: restored.rollout_by,
+           payload: restored.payload,
+           rolled_back_from_audit_id: id
+         }}
+
+      {:error, :not_found} ->
+        {:error, "Audit log #{inspect(id)} not found"}
+
+      {:error, :no_before_state} ->
+        {:error, "Audit log #{inspect(id)} has no prior state to roll back to"}
+
+      {:error, cs} ->
+        {:error, format_changeset_error(cs)}
+    end
+  end
+
+  defp run_tool("attach_segment", %{"flag" => flag, "segment" => seg}, %{actor: actor}) do
+    case Greenlight.attach_segment(flag, seg, actor: actor) do
       {:ok, updated} -> {:ok, %{flag: updated.key, segment_keys: updated.segment_keys}}
       {:error, cs} -> {:error, format_changeset_error(cs)}
     end
   end
 
-  defp run_tool("detach_segment", %{"flag" => flag, "segment" => seg}, _ctx) do
-    case Greenlight.detach_segment(flag, seg) do
+  defp run_tool("detach_segment", %{"flag" => flag, "segment" => seg}, %{actor: actor}) do
+    case Greenlight.detach_segment(flag, seg, actor: actor) do
       {:ok, updated} -> {:ok, %{flag: updated.key, segment_keys: updated.segment_keys}}
       {:error, cs} -> {:error, format_changeset_error(cs)}
     end
@@ -494,15 +841,17 @@ defmodule Greenlight.Web.MCPPlug do
   defp run_tool(
          "add_rule",
          %{"flag" => flag, "field" => field, "op" => op, "value" => value},
-         _ctx
+         %{actor: actor}
        ) do
-    case Greenlight.add_rule(flag, %{field: field, op: op, value: value}) do
+    case Greenlight.add_rule(flag, %{field: field, op: op, value: value}, actor: actor) do
       {:ok, updated} -> {:ok, %{flag: updated.key, rules: updated.rules}}
       {:error, cs} -> {:error, format_changeset_error(cs)}
     end
   end
 
-  defp run_tool("set_rollout", %{"flag" => flag, "rollout_percentage" => pct} = args, _ctx)
+  defp run_tool("set_rollout", %{"flag" => flag, "rollout_percentage" => pct} = args, %{
+         actor: actor
+       })
        when is_integer(pct) do
     attrs =
       %{rollout_percentage: pct}
@@ -513,7 +862,7 @@ defmodule Greenlight.Web.MCPPlug do
         end
       end)
 
-    case Greenlight.update_flag(flag, attrs) do
+    case Greenlight.update_flag(flag, attrs, actor: actor) do
       {:ok, updated} ->
         {:ok,
          %{
@@ -538,12 +887,6 @@ defmodule Greenlight.Web.MCPPlug do
   defp all_tools do
     entity_types = Greenlight.entities() |> Enum.map(& &1.type)
     entity_hint = if entity_types == [], do: "e.g. user, team", else: Enum.join(entity_types, ", ")
-
-    lease_prop = %{
-      type: "string",
-      description:
-        "Optional time-bounded gl_lease_... token to elevate permissions for this call without reconnecting"
-    }
 
     [
       %{
@@ -635,10 +978,46 @@ defmodule Greenlight.Web.MCPPlug do
         }
       },
       %{
+        name: "list_audit_logs",
+        tier: :read,
+        description:
+          "List recent feature flag mutation history (who changed what, before/after diff, and audit_log_id for 1-click rollback).",
+        inputSchema: %{
+          type: "object",
+          properties: %{
+            flag: %{type: "string", description: "Optional flag key to filter history"},
+            limit: %{type: "integer", description: "Max entries (default 20, max 25)"}
+          },
+          required: []
+        }
+      },
+      %{
+        name: "request_elevation",
+        tier: :read,
+        description:
+          "Request temporary, scoped write/admin elevation for this MCP session via an out-of-band admin browser approval link (zero secrets enter the LLM context).",
+        inputSchema: %{
+          type: "object",
+          properties: %{
+            flag: %{type: "string", description: "Optional flag key to scope elevation (omit for all flags)"},
+            access: %{type: "string", enum: ["write", "admin"], description: "Requested permission tier"},
+            tools: %{
+              type: "array",
+              items: %{type: "string"},
+              description: "Optional allowlist of mutating tools (e.g. [\"set_rollout\", \"rollback_flag\"])"
+            },
+            ttl_minutes: %{type: "integer", description: "Requested duration in minutes (default 60)"},
+            label: %{type: "string", description: "Short label (e.g. Sentry Rollout Agent)"},
+            reason: %{type: "string", description: "Why temporary access is needed (shown to approving admin)"}
+          },
+          required: ["access", "reason"]
+        }
+      },
+      %{
         name: "set_override",
         tier: :write,
         description:
-          "Set an explicit Allow (true) or Deny (false) override on a flag for a specific entity.",
+          "Set an explicit Allow (true) or Deny (false) override on a flag for a specific entity, with optional JSON payload.",
         inputSchema: %{
           type: "object",
           properties: %{
@@ -646,8 +1025,8 @@ defmodule Greenlight.Web.MCPPlug do
             entity_type: %{type: "string", description: "Entity type (#{entity_hint})"},
             entity_id: %{type: "string"},
             enabled: %{type: "boolean"},
-            note: %{type: "string", description: "Optional audit note"},
-            lease_token: lease_prop
+            payload: %{description: "Optional JSON payload override (object, array, string, number, or null)"},
+            note: %{type: "string", description: "Optional audit note"}
           },
           required: ["flag", "entity_type", "entity_id", "enabled"]
         }
@@ -661,8 +1040,7 @@ defmodule Greenlight.Web.MCPPlug do
           properties: %{
             flag: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"},
-            lease_token: lease_prop
+            entity_id: %{type: "string"}
           },
           required: ["flag", "entity_type", "entity_id"]
         }
@@ -676,8 +1054,7 @@ defmodule Greenlight.Web.MCPPlug do
           properties: %{
             segment: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"},
-            lease_token: lease_prop
+            entity_id: %{type: "string"}
           },
           required: ["segment", "entity_type", "entity_id"]
         }
@@ -691,8 +1068,7 @@ defmodule Greenlight.Web.MCPPlug do
           properties: %{
             segment: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"},
-            lease_token: lease_prop
+            entity_id: %{type: "string"}
           },
           required: ["segment", "entity_type", "entity_id"]
         }
@@ -705,8 +1081,7 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             key: %{type: "string"},
-            description: %{type: "string"},
-            lease_token: lease_prop
+            description: %{type: "string"}
           },
           required: ["key"]
         }
@@ -719,10 +1094,36 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            enabled: %{type: "boolean"},
-            lease_token: lease_prop
+            enabled: %{type: "boolean"}
           },
           required: ["flag", "enabled"]
+        }
+      },
+      %{
+        name: "set_payload",
+        tier: :admin,
+        description:
+          "Set or clear the default JSON payload (e.g. model name, limits, config object) returned when a flag evaluates to true.",
+        inputSchema: %{
+          type: "object",
+          properties: %{
+            flag: %{type: "string"},
+            payload: %{description: "Any JSON value (object, array, string, number, boolean) or null to clear"}
+          },
+          required: ["flag", "payload"]
+        }
+      },
+      %{
+        name: "rollback_flag",
+        tier: :admin,
+        description:
+          "Atomically roll a feature flag (including rollout, rules, segments, payload, and overrides) back to the state before a specific audit_log_id.",
+        inputSchema: %{
+          type: "object",
+          properties: %{
+            audit_log_id: %{type: "string", description: "ID from list_audit_logs"}
+          },
+          required: ["audit_log_id"]
         }
       },
       %{
@@ -733,8 +1134,7 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            segment: %{type: "string"},
-            lease_token: lease_prop
+            segment: %{type: "string"}
           },
           required: ["flag", "segment"]
         }
@@ -747,8 +1147,7 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            segment: %{type: "string"},
-            lease_token: lease_prop
+            segment: %{type: "string"}
           },
           required: ["flag", "segment"]
         }
@@ -766,8 +1165,7 @@ defmodule Greenlight.Web.MCPPlug do
               type: "string",
               enum: ["equals", "not_equals", "ends_with", "starts_with", "contains", "in"]
             },
-            value: %{type: "string"},
-            lease_token: lease_prop
+            value: %{type: "string"}
           },
           required: ["flag", "field", "op", "value"]
         }
@@ -781,8 +1179,7 @@ defmodule Greenlight.Web.MCPPlug do
           properties: %{
             flag: %{type: "string"},
             rollout_percentage: %{type: "integer", minimum: 0, maximum: 100},
-            rollout_by: %{type: "string", description: "Entity type for stickiness (#{entity_hint})"},
-            lease_token: lease_prop
+            rollout_by: %{type: "string", description: "Entity type for stickiness (#{entity_hint})"}
           },
           required: ["flag", "rollout_percentage"]
         }
@@ -790,17 +1187,34 @@ defmodule Greenlight.Web.MCPPlug do
     ]
   end
 
+  defp build_approval_url(conn, dashboard_path, request_id) do
+    scheme = Atom.to_string(conn.scheme)
+
+    port_suffix =
+      case {scheme, conn.port} do
+        {"http", 80} -> ""
+        {"https", 443} -> ""
+        {_, port} when is_integer(port) -> ":#{port}"
+        _ -> ""
+      end
+
+    "#{scheme}://#{conn.host}#{port_suffix}#{dashboard_path}?approve=#{request_id}"
+  end
+
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
 
   defp read_json_body(%Plug.Conn{body_params: %Plug.Conn.Unfetched{}} = conn) do
-    case Plug.Conn.read_body(conn) do
+    case Plug.Conn.read_body(conn, length: @max_body_bytes) do
       {:ok, raw, conn} ->
         case Jason.decode(raw) do
           {:ok, decoded} -> {:ok, decoded, conn}
           {:error, _} -> {:error, conn}
         end
+
+      {:more, _partial, conn} ->
+        {:error, :too_large, conn}
 
       _ ->
         {:error, conn}

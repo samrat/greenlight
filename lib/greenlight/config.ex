@@ -20,7 +20,7 @@ defmodule Greenlight.Config do
   @label_candidates [:email, :name, :username, :handle, :slug, :title]
   @search_candidates [:email, :name, :username, :handle, :slug, :title]
   @badge_candidates [:role, :status, :plan, :tier, :tier_override, :type]
-  @sensitive_pattern ~r/(password|hash|token|secret|api_key|salt|ssn|credit)/i
+  @sensitive_pattern ~r/(password|hash|token|secret|api_key|salt|ssn|credit|phone|dob|stripe|otp|totp|two_factor|recovery|encrypted|private_key|oauth|credential|billing|card)/i
 
   def all do
     Application.get_all_env(:greenlight)
@@ -54,6 +54,14 @@ defmodule Greenlight.Config do
     Application.get_env(:greenlight, :topic, "greenlight:updates")
   end
 
+  def pg_notify? do
+    Application.get_env(:greenlight, :pg_notify, false)
+  end
+
+  def pg_notify_channel do
+    Application.get_env(:greenlight, :pg_notify_channel, "greenlight_updates")
+  end
+
   @doc """
   Returns registered flag definitions normalized into maps.
   Accepts `key: "description"`, `key: [description: "...", default: false]`, or `:key`.
@@ -62,24 +70,26 @@ defmodule Greenlight.Config do
     Application.get_env(:greenlight, :flags, [])
     |> Enum.map(fn
       {key, desc} when is_binary(desc) ->
-        %{key: normalize_key(key), description: desc, default: false}
+        %{key: normalize_key(key), description: desc, default: false, payload: nil}
 
       {key, opts} when is_list(opts) ->
         %{
           key: normalize_key(key),
           description: Keyword.get(opts, :description, ""),
-          default: Keyword.get(opts, :default, false)
+          default: Keyword.get(opts, :default, false),
+          payload: Keyword.get(opts, :payload, nil)
         }
 
       {key, %{} = opts} ->
         %{
           key: normalize_key(key),
           description: Map.get(opts, :description, ""),
-          default: Map.get(opts, :default, false)
+          default: Map.get(opts, :default, false),
+          payload: Map.get(opts, :payload, nil)
         }
 
       key when is_atom(key) or is_binary(key) ->
-        %{key: normalize_key(key), description: "", default: false}
+        %{key: normalize_key(key), description: "", default: false, payload: nil}
     end)
   end
 

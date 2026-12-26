@@ -23,7 +23,7 @@ defmodule Greenlight.Migration do
 
   use Ecto.Migration
 
-  @latest_version 4
+  @latest_version 6
 
   def up(opts \\ []) do
     version = Keyword.get(opts, :version, :all)
@@ -34,6 +34,8 @@ defmodule Greenlight.Migration do
         up_v2()
         up_v3()
         up_v4()
+        up_v5()
+        up_v6()
 
       1 ->
         up_v1(opts)
@@ -46,6 +48,12 @@ defmodule Greenlight.Migration do
 
       4 ->
         up_v4()
+
+      5 ->
+        up_v5()
+
+      6 ->
+        up_v6()
     end
   end
 
@@ -54,10 +62,18 @@ defmodule Greenlight.Migration do
 
     case version do
       :all ->
+        down_v6()
+        down_v5()
         down_v4()
         down_v3()
         down_v2()
         down_v1()
+
+      6 ->
+        down_v6()
+
+      5 ->
+        down_v5()
 
       4 ->
         down_v4()
@@ -201,6 +217,74 @@ defmodule Greenlight.Migration do
 
     create_if_not_exists unique_index(:feature_flag_mcp_tokens, [:token_hash])
     create_if_not_exists index(:feature_flag_mcp_tokens, [:expires_at])
+  end
+
+  defp up_v5 do
+    execute("""
+    ALTER TABLE feature_flags
+      ADD COLUMN IF NOT EXISTS payload jsonb
+    """)
+
+    execute("""
+    ALTER TABLE feature_flag_overrides
+      ADD COLUMN IF NOT EXISTS payload jsonb
+    """)
+
+    create_if_not_exists table(:feature_flag_audit_logs, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :seq, :bigserial, null: false
+      add :flag_key, :string, null: false
+      add :action, :string, null: false
+      add :actor, :string, null: false, default: "system"
+      add :summary, :string, null: false, default: ""
+      add :before_state, :jsonb
+      add :after_state, :jsonb
+
+      timestamps(type: :utc_datetime_usec, updated_at: false)
+    end
+
+    create_if_not_exists index(:feature_flag_audit_logs, [:flag_key, :seq])
+    create_if_not_exists index(:feature_flag_audit_logs, [:seq])
+  end
+
+  defp up_v6 do
+    execute("""
+    ALTER TABLE feature_flag_mcp_tokens
+      ADD COLUMN IF NOT EXISTS allowed_tools text[] NOT NULL DEFAULT '{}',
+      ADD COLUMN IF NOT EXISTS allow_entity_search boolean NOT NULL DEFAULT true,
+      ADD COLUMN IF NOT EXISTS session_id_hash text,
+      ADD COLUMN IF NOT EXISTS approved_at timestamp(0) without time zone,
+      ADD COLUMN IF NOT EXISTS requested_ttl_minutes integer,
+      ADD COLUMN IF NOT EXISTS reason text
+    """)
+
+    execute("""
+    UPDATE feature_flag_mcp_tokens
+    SET approved_at = inserted_at
+    WHERE approved_at IS NULL AND session_id_hash IS NULL
+    """)
+
+    create_if_not_exists index(:feature_flag_mcp_tokens, [:session_id_hash])
+  end
+
+  defp down_v6 do
+    drop_if_exists index(:feature_flag_mcp_tokens, [:session_id_hash])
+
+    execute("""
+    ALTER TABLE feature_flag_mcp_tokens
+      DROP COLUMN IF EXISTS reason,
+      DROP COLUMN IF EXISTS requested_ttl_minutes,
+      DROP COLUMN IF EXISTS approved_at,
+      DROP COLUMN IF EXISTS session_id_hash,
+      DROP COLUMN IF EXISTS allow_entity_search,
+      DROP COLUMN IF EXISTS allowed_tools
+    """)
+  end
+
+  defp down_v5 do
+    drop_if_exists table(:feature_flag_audit_logs)
+    execute("ALTER TABLE feature_flag_overrides DROP COLUMN IF EXISTS payload")
+    execute("ALTER TABLE feature_flags DROP COLUMN IF EXISTS payload")
   end
 
   defp down_v4 do
