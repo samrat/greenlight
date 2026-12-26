@@ -1,0 +1,789 @@
+defmodule Greenlight do
+  @moduledoc """
+  Self-hosted feature flags for Elixir & Phoenix backed by your existing Ecto
+  database + ETS cache, with automatic Ecto schema discovery, runtime targeting
+  rules, `async: true` process test overrides, and a standalone LiveView dashboard.
+
+  Add `Greenlight` directly to your application's supervision tree:
+
+      children = [
+        MyApp.Repo,
+        {Phoenix.PubSub, name: MyApp.PubSub},
+        Greenlight
+      ]
+
+  ## Evaluation Precedence
+
+  1. Process-scoped test override (`put_test_override/2`)
+  2. Explicit entity overrides, in configured `entities:` order (first = highest precedence)
+  3. Global `enabled` toggle
+  4. Runtime attribute targeting rules (e.g. `user.email ends_with "@company.com"`)
+  5. Deterministic percentage rollout sticky by configured `rollout_by` entity
+  6. Registered flag default (or `false`)
+  """
+
+  import Ecto.Query, warn: false
+
+  alias Greenlight.{Cache, Config, Entity, Flag, Override}
+
+  @test_override_dict_key :greenlight_test_overrides
+
+  def child_spec(opts) do
+    Cache.child_spec(opts)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Registry & Config Accessors
+  # ---------------------------------------------------------------------------
+
+  def known_flags, do: Config.known_flags()
+  def known_flag?(flag), do: Map.has_key?(Config.known_flags_by_key(), normalize_key(flag))
+  def entities, do: Config.entities()
+  def rule_field_options, do: Entity.rule_field_options()
+  def topic, do: Config.topic()
+  def pubsub, do: Config.pubsub()
+
+  # ---------------------------------------------------------------------------
+  # Evaluation API
+  # ---------------------------------------------------------------------------
+
+  def enabled?(flag, opts \\ []) do
+    {result, _reason} = evaluate(flag, opts)
+    result
+  end
+
+  def evaluate(flag, opts \\ []) do
+    flag_key = normalize_key(flag)
+
+    case get_test_override(flag_key) do
+      {:ok, value} ->
+        {value, :test_override}
+
+      :none ->
+        ctx = normalize_context(opts)
+        snapshot = load_cached_snapshot(flag_key)
+        evaluate_snapshot(flag_key, snapshot, ctx)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Test Helpers (async-safe process overrides)
+  # ---------------------------------------------------------------------------
+
+  def put_test_override(flag, enabled) when is_boolean(enabled) do
+    overrides =
+      Process.get(@test_override_dict_key, %{})
+      |> Map.put(normalize_key(flag), enabled)
+
+    Process.put(@test_override_dict_key, overrides)
+    :ok
+  end
+
+  def clear_test_overrides do
+    Process.delete(@test_override_dict_key)
+    :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # Mutation API
+  # ---------------------------------------------------------------------------
+
+  def enable(flag, opts \\ []) do
+    case extract_override_target(opts) do
+      nil -> set_global(flag, true)
+      {entity_type, entity_id} -> set_override(flag, entity_type, entity_id, true, opts)
+    end
+  end
+
+  def disable(flag, opts \\ []) do
+    case extract_override_target(opts) do
+      nil -> set_global(flag, false)
+      {entity_type, entity_id} -> set_override(flag, entity_type, entity_id, false, opts)
+    end
+  end
+
+  def set_global(flag, enabled) when is_boolean(enabled) do
+    with {:ok, record} <- ensure_flag(flag) do
+      update_flag(record, %{enabled: enabled})
+    end
+  end
+
+  def create_flag(attrs) when is_map(attrs) do
+    %Flag{}
+    |> Flag.changeset(attrs)
+    |> Config.repo().insert()
+    |> tap_broadcast()
+  end
+
+  def update_flag(%Flag{} = flag, attrs) when is_map(attrs) do
+    flag
+    |> Flag.changeset(attrs)
+    |> Config.repo().update()
+    |> tap_broadcast()
+  end
+
+  def update_flag(flag_key, attrs)
+      when (is_binary(flag_key) or is_atom(flag_key)) and is_map(attrs) do
+    with {:ok, record} <- ensure_flag(flag_key) do
+      update_flag(record, attrs)
+    end
+  end
+
+  def delete_flag(%Flag{} = flag) do
+    flag
+    |> Config.repo().delete()
+    |> tap_broadcast()
+  end
+
+  def delete_flag(flag_key) when is_binary(flag_key) or is_atom(flag_key) do
+    key = normalize_key(flag_key)
+
+    case Config.repo().get_by(Flag, key: key) do
+      nil -> {:error, :not_found}
+      %Flag{} = record -> delete_flag(record)
+    end
+  end
+
+  def set_override(flag, entity_type, entity_id, enabled, opts \\ []) when is_boolean(enabled) do
+    entity_type_str = normalize_key(entity_type)
+    entity_id_str = to_string(entity_id)
+
+    with {:ok, record} <- ensure_flag(flag) do
+      attrs = %{
+        flag_id: record.id,
+        entity_type: entity_type_str,
+        entity_id: entity_id_str,
+        enabled: enabled,
+        note: Keyword.get(opts, :note),
+        updated_by: Keyword.get(opts, :updated_by)
+      }
+
+      changeset = Override.changeset(%Override{}, attrs)
+
+      Config.repo().insert(
+        changeset,
+        on_conflict: {:replace, [:enabled, :note, :updated_by, :updated_at]},
+        conflict_target: [:flag_id, :entity_type, :entity_id],
+        returning: true
+      )
+      |> case do
+        {:ok, override} ->
+          broadcast_change(record.key)
+          {:ok, override}
+
+        {:error, cs} ->
+          {:error, cs}
+      end
+    end
+  end
+
+  def delete_override(flag, entity_type, entity_id) do
+    key = normalize_key(flag)
+    entity_type_str = normalize_key(entity_type)
+    entity_id_str = to_string(entity_id)
+
+    case Config.repo().get_by(Flag, key: key) do
+      nil ->
+        {:ok, 0}
+
+      %Flag{id: flag_id} ->
+        {count, _} =
+          from(o in Override,
+            where:
+              o.flag_id == ^flag_id and
+                o.entity_type == ^entity_type_str and
+                o.entity_id == ^entity_id_str
+          )
+          |> Config.repo().delete_all()
+
+        broadcast_change(key)
+        {:ok, count}
+    end
+  end
+
+  def add_rule(flag, rule_attrs) when is_map(rule_attrs) do
+    with {:ok, record} <- ensure_flag(flag) do
+      new_rule = %{
+        "id" => Ecto.UUID.generate(),
+        "field" => to_string(Map.get(rule_attrs, "field") || Map.get(rule_attrs, :field) || ""),
+        "op" => to_string(Map.get(rule_attrs, "op") || Map.get(rule_attrs, :op) || ""),
+        "value" => to_string(Map.get(rule_attrs, "value") || Map.get(rule_attrs, :value) || "")
+      }
+
+      update_flag(record, %{rules: (record.rules || []) ++ [new_rule]})
+    end
+  end
+
+  def remove_rule(flag, rule_id) when is_binary(rule_id) do
+    with {:ok, record} <- ensure_flag(flag) do
+      remaining = Enum.reject(record.rules || [], &(Map.get(&1, "id") == rule_id))
+      update_flag(record, %{rules: remaining})
+    end
+  end
+
+  def ensure_flag(flag) do
+    key = normalize_key(flag)
+    repo = Config.repo()
+
+    case repo.get_by(Flag, key: key) do
+      %Flag{} = existing ->
+        {:ok, existing}
+
+      nil ->
+        meta = Map.get(Config.known_flags_by_key(), key, %{description: "", default: false})
+
+        %Flag{}
+        |> Flag.changeset(%{
+          key: key,
+          description: meta.description,
+          enabled: meta.default,
+          rollout_by: Config.default_rollout_by()
+        })
+        |> repo.insert(on_conflict: :nothing, conflict_target: :key)
+        |> case do
+          {:ok, %Flag{id: id} = inserted} when not is_nil(id) ->
+            broadcast_change(key)
+            {:ok, inserted}
+
+          {:ok, _} ->
+            case repo.get_by(Flag, key: key) do
+              %Flag{} = existing -> {:ok, existing}
+              nil -> {:error, :not_found}
+            end
+
+          {:error, cs} ->
+            {:error, cs}
+        end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Dashboard Queries
+  # ---------------------------------------------------------------------------
+
+  def list_flags do
+    db_flags =
+      from(f in Flag,
+        order_by: [asc: f.key],
+        preload: [overrides: ^from(o in Override, order_by: [desc: o.updated_at])]
+      )
+      |> Config.repo().all()
+
+    db_by_key = Map.new(db_flags, &{&1.key, &1})
+
+    virtual_flags =
+      Config.known_flags()
+      |> Enum.reject(&Map.has_key?(db_by_key, &1.key))
+      |> Enum.map(fn meta ->
+        %Flag{
+          id: nil,
+          key: meta.key,
+          description: meta.description,
+          enabled: meta.default,
+          rollout_percentage: 0,
+          rollout_by: Config.default_rollout_by(),
+          rules: [],
+          overrides: []
+        }
+      end)
+
+    all_flags = Enum.sort_by(db_flags ++ virtual_flags, & &1.key)
+    hydrate_flags(all_flags)
+  end
+
+  def get_flag(flag_key) do
+    key = normalize_key(flag_key)
+
+    case from(f in Flag,
+           where: f.key == ^key,
+           preload: [overrides: ^from(o in Override, order_by: [desc: o.updated_at])]
+         )
+         |> Config.repo().one() do
+      %Flag{} = record ->
+        [hydrated] = hydrate_flags([record])
+        hydrated
+
+      nil ->
+        case Map.get(Config.known_flags_by_key(), key) do
+          nil ->
+            nil
+
+          meta ->
+            [hydrated] =
+              hydrate_flags([
+                %Flag{
+                  id: nil,
+                  key: meta.key,
+                  description: meta.description,
+                  enabled: meta.default,
+                  rollout_percentage: 0,
+                  rollout_by: Config.default_rollout_by(),
+                  rules: [],
+                  overrides: []
+                }
+              ])
+
+            hydrated
+        end
+    end
+  end
+
+  def flags_for_entity(entity_type, entity_id) do
+    type = normalize_key(entity_type)
+    id_str = to_string(entity_id)
+
+    case Entity.fetch_one(type, id_str) do
+      nil ->
+        {:error, :not_found}
+
+      record ->
+        related_opts = Entity.related_context(type, record)
+
+        eval_ctx =
+          merge_context(
+            normalize_context(related_opts),
+            %{ids: %{type => id_str}, records: %{type => record}}
+          )
+
+        flags =
+          list_flags()
+          |> Enum.map(fn flag ->
+            override =
+              Enum.find(flag.overrides, fn o ->
+                o.entity_type == type and o.entity_id == id_str
+              end)
+
+            {effective_enabled, reason} = evaluate(flag.key, eval_ctx)
+
+            %{
+              flag: flag,
+              override: override,
+              effective_enabled: effective_enabled,
+              reason: reason
+            }
+          end)
+
+        {:ok, %{entity: Entity.summarize(type, record), flags: flags}}
+    end
+  end
+
+  def search_entities(entity_type, query \\ "", limit \\ 10) do
+    Entity.search(entity_type, query, limit)
+  end
+
+  def format_reason(:test_override), do: "Test override"
+
+  def format_reason({:override, entity_type}) do
+    label =
+      case Config.entity_by_type(entity_type) do
+        %{singular: singular} -> singular
+        nil -> String.capitalize(to_string(entity_type))
+      end
+
+    "#{label} override"
+  end
+
+  def format_reason(:global), do: "Global ON"
+
+  def format_reason({:rule, %{"field" => f, "op" => op, "value" => v}}),
+    do: "Rule: #{f} #{op} #{v}"
+
+  def format_reason({:rollout, pct, by}), do: "#{pct}% #{by} rollout"
+  def format_reason(:default), do: "Default"
+  def format_reason(other), do: inspect(other)
+
+  # ---------------------------------------------------------------------------
+  # Private Evaluation Helpers
+  # ---------------------------------------------------------------------------
+
+  defp load_cached_snapshot(flag_key) do
+    Cache.fetch(flag_key, fn ->
+      case from(f in Flag, where: f.key == ^flag_key, preload: [:overrides])
+           |> Config.repo().one() do
+        nil ->
+          :not_found
+
+        %Flag{} = flag ->
+          overrides =
+            Map.new(flag.overrides, fn o ->
+              {{o.entity_type, o.entity_id}, o.enabled}
+            end)
+
+          rollout_by =
+            if flag.rollout_by in [nil, ""], do: Config.default_rollout_by(), else: flag.rollout_by
+
+          %{
+            key: flag.key,
+            enabled: flag.enabled,
+            rollout_percentage: flag.rollout_percentage,
+            rollout_by: rollout_by,
+            rules: flag.rules || [],
+            overrides: overrides
+          }
+      end
+    end)
+  end
+
+  defp evaluate_snapshot(flag_key, :not_found, _ctx) do
+    default =
+      case Map.get(Config.known_flags_by_key(), flag_key) do
+        %{default: val} -> val
+        _ -> false
+      end
+
+    {default, :default}
+  end
+
+  defp evaluate_snapshot(flag_key, snapshot, ctx) do
+    case match_override(snapshot.overrides, ctx) do
+      {:ok, entity_type, val} ->
+        {val, {:override, entity_type}}
+
+      :none ->
+        if snapshot.enabled do
+          {true, :global}
+        else
+          case match_rules(snapshot.rules, ctx) do
+            {:matched, rule} ->
+              {true, {:rule, rule}}
+
+            :no_match ->
+              evaluate_rollout(flag_key, snapshot, ctx)
+          end
+        end
+    end
+  end
+
+  defp match_override(overrides, %{ids: ids}) when map_size(ids) == 0 or map_size(overrides) == 0,
+    do: :none
+
+  defp match_override(overrides, %{ids: ids}) do
+    configured_order = Config.entity_types()
+    extra_types = Map.keys(ids) -- configured_order
+
+    Enum.find_value(configured_order ++ extra_types, :none, fn type ->
+      with {:ok, id} <- Map.fetch(ids, type),
+           {:ok, val} <- Map.fetch(overrides, {type, id}) do
+        {:ok, type, val}
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp evaluate_rollout(flag_key, %{rollout_percentage: pct, rollout_by: by}, %{ids: ids})
+       when is_integer(pct) and pct > 0 do
+    bucket_id =
+      Map.get(ids, by) ||
+        Enum.find_value(Config.entity_types(), fn t -> Map.get(ids, t) end) ||
+        ids |> Map.values() |> List.first()
+
+    cond do
+      pct >= 100 ->
+        {true, {:rollout, 100, by}}
+
+      is_binary(bucket_id) and :erlang.phash2({flag_key, bucket_id}, 100) < pct ->
+        {true, {:rollout, pct, by}}
+
+      true ->
+        {false, :default}
+    end
+  end
+
+  defp evaluate_rollout(_flag_key, _snapshot, _ctx), do: {false, :default}
+
+  defp match_rules([], _ctx), do: :no_match
+
+  defp match_rules(rules, ctx) when is_list(rules) do
+    ctx = ensure_rule_entities_loaded(rules, ctx)
+
+    Enum.find_value(rules, :no_match, fn rule ->
+      if rule_matches?(rule, ctx), do: {:matched, rule}, else: nil
+    end)
+  end
+
+  defp ensure_rule_entities_loaded(rules, ctx) do
+    needed_types =
+      rules
+      |> Enum.map(fn rule ->
+        case String.split(Map.get(rule, "field", ""), ".", parts: 2) do
+          [type, _attr] -> type
+          _ -> nil
+        end
+      end)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    Enum.reduce(needed_types, ctx, fn type, acc ->
+      if is_nil(Map.get(acc.records, type)) and is_binary(Map.get(acc.ids, type)) do
+        case Entity.fetch_one(type, acc.ids[type]) do
+          nil -> acc
+          record -> put_in(acc, [:records, type], record)
+        end
+      else
+        acc
+      end
+    end)
+  end
+
+  defp rule_matches?(%{"field" => field, "op" => op, "value" => target}, ctx) do
+    with [entity_type, attr_name] <- String.split(field, ".", parts: 2),
+         record when not is_nil(record) <- Map.get(ctx.records, entity_type),
+         {:ok, actual} <- Entity.extract_attribute(entity_type, attr_name, record) do
+      compare_value(actual, op, target)
+    else
+      _ -> false
+    end
+  end
+
+  defp rule_matches?(_, _), do: false
+
+  defp compare_value(actual, op, target) do
+    a = actual |> String.trim() |> String.downcase()
+    t = target |> String.trim() |> String.downcase()
+
+    case op do
+      "equals" -> a == t
+      "not_equals" -> a != t
+      "ends_with" -> t != "" and String.ends_with?(a, t)
+      "starts_with" -> t != "" and String.starts_with?(a, t)
+      "contains" -> t != "" and String.contains?(a, t)
+      "in" -> compare_in(a, t)
+      _ -> false
+    end
+  end
+
+  defp compare_in(actual, target) do
+    target
+    |> String.split(~r/[,]+/)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.member?(actual)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Context Normalization
+  # ---------------------------------------------------------------------------
+
+  defp normalize_context(%{ids: ids, records: records}) when is_map(ids) and is_map(records),
+    do: %{ids: ids, records: records}
+
+  defp normalize_context(%{__struct__: _} = record) do
+    put_context_struct(%{ids: %{}, records: %{}}, record)
+  end
+
+  defp normalize_context(list) when is_list(list) do
+    Enum.reduce(list, %{ids: %{}, records: %{}}, fn item, acc ->
+      case item do
+        %{__struct__: _} = record ->
+          put_context_struct(acc, record)
+
+        {k, v} when k in [:for, :for_actor] ->
+          put_context_struct(acc, v)
+
+        {k, v} ->
+          put_context_kv(acc, k, v)
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp normalize_context(map) when is_map(map) do
+    map |> Enum.to_list() |> normalize_context()
+  end
+
+  defp normalize_context(_), do: %{ids: %{}, records: %{}}
+
+  defp put_context_struct(ctx, %{__struct__: _} = record) do
+    case Entity.resolve_struct(record) do
+      {:ok, type, id, rec} ->
+        ctx
+        |> put_in([:ids, type], id)
+        |> put_in([:records, type], rec)
+
+      :error ->
+        ctx
+    end
+  end
+
+  defp put_context_struct(ctx, _), do: ctx
+
+  defp put_context_kv(ctx, _k, nil), do: ctx
+  defp put_context_kv(ctx, _k, ""), do: ctx
+
+  defp put_context_kv(ctx, key, %{__struct__: _} = record) do
+    type = normalize_key(key)
+
+    case Entity.resolve_struct(record) do
+      {:ok, resolved_type, id, rec} ->
+        ctx
+        |> put_in([:ids, resolved_type], id)
+        |> put_in([:records, resolved_type], rec)
+
+      :error ->
+        id = Entity.record_id(type, record)
+
+        ctx
+        |> put_in([:ids, type], id)
+        |> put_in([:records, type], record)
+    end
+  end
+
+  defp put_context_kv(ctx, key, val) do
+    key_str = normalize_key(key)
+
+    cond do
+      String.ends_with?(key_str, "_id") ->
+        type = String.replace_suffix(key_str, "_id", "")
+        id_str = to_string(val)
+
+        if id_str == "" or Map.has_key?(ctx.ids, type) do
+          ctx
+        else
+          put_in(ctx, [:ids, type], id_str)
+        end
+
+      is_binary(val) or is_integer(val) ->
+        put_in(ctx, [:ids, key_str], to_string(val))
+
+      true ->
+        ctx
+    end
+  end
+
+  defp merge_context(base, override) do
+    %{
+      ids: Map.merge(base.ids, override.ids),
+      records: Map.merge(base.records, override.records)
+    }
+  end
+
+  defp extract_override_target(opts) when is_list(opts) do
+    ctx = normalize_context(opts)
+
+    Enum.find_value(Config.entity_types() ++ Map.keys(ctx.ids), fn type ->
+      case Map.fetch(ctx.ids, type) do
+        {:ok, id} -> {type, id}
+        :error -> nil
+      end
+    end)
+  end
+
+  defp extract_override_target(%{__struct__: _} = record) do
+    case Entity.resolve_struct(record) do
+      {:ok, type, id, _} -> {type, id}
+      :error -> nil
+    end
+  end
+
+  defp extract_override_target(_), do: nil
+
+  defp get_test_override(flag_key) do
+    case Process.get(@test_override_dict_key) do
+      %{^flag_key => val} ->
+        {:ok, val}
+
+      _ ->
+        check_caller_test_overrides(Process.get(:"$callers", []), flag_key)
+    end
+  end
+
+  defp check_caller_test_overrides([], _flag_key), do: :none
+
+  defp check_caller_test_overrides([pid | rest], flag_key) when is_pid(pid) do
+    with {:dictionary, dict} <- Process.info(pid, :dictionary),
+         {@test_override_dict_key, %{^flag_key => val}} <-
+           List.keyfind(dict, @test_override_dict_key, 0) do
+      {:ok, val}
+    else
+      _ -> check_caller_test_overrides(rest, flag_key)
+    end
+  end
+
+  defp check_caller_test_overrides([_ | rest], flag_key),
+    do: check_caller_test_overrides(rest, flag_key)
+
+  defp hydrate_flags(flags) do
+    all_overrides = Enum.flat_map(flags, &(&1.overrides || []))
+
+    summaries_by_type =
+      all_overrides
+      |> Enum.group_by(& &1.entity_type, & &1.entity_id)
+      |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
+
+    known_by_key = Config.known_flags_by_key()
+
+    Enum.map(flags, fn flag ->
+      hydrated_overrides =
+        Enum.map(flag.overrides || [], fn o ->
+          entity =
+            summaries_by_type
+            |> Map.get(o.entity_type, %{})
+            |> Map.get(o.entity_id) ||
+              Entity.missing_summary(o.entity_type, o.entity_id)
+
+          %{
+            id: o.id,
+            entity_type: o.entity_type,
+            entity_id: o.entity_id,
+            enabled: o.enabled,
+            note: o.note,
+            updated_at: o.updated_at,
+            updated_by: o.updated_by,
+            entity: entity
+          }
+        end)
+
+      meta = Map.get(known_by_key, flag.key)
+
+      rollout_by =
+        if flag.rollout_by in [nil, ""], do: Config.default_rollout_by(), else: flag.rollout_by
+
+      %{
+        id: flag.id,
+        key: flag.key,
+        description:
+          if(flag.description in [nil, ""] and meta, do: meta.description, else: flag.description),
+        enabled: flag.enabled,
+        rollout_percentage: flag.rollout_percentage || 0,
+        rollout_by: rollout_by,
+        rules: flag.rules || [],
+        overrides: hydrated_overrides,
+        registered?: meta != nil,
+        persisted?: flag.id != nil,
+        updated_at: flag.updated_at
+      }
+    end)
+  end
+
+  defp normalize_key(key) when is_atom(key), do: Atom.to_string(key)
+  defp normalize_key(key) when is_binary(key), do: key |> String.trim() |> String.downcase()
+
+  defp tap_broadcast({:ok, %Flag{key: key}} = result) do
+    broadcast_change(key)
+    result
+  end
+
+  defp tap_broadcast(other), do: other
+
+  defp broadcast_change(flag_key) do
+    Cache.invalidate(flag_key)
+    topic = Config.topic()
+    msg = {:greenlight_updated, flag_key}
+
+    cond do
+      is_function(Config.broadcaster(), 2) ->
+        Config.broadcaster().(topic, msg)
+
+      pubsub = Config.pubsub() ->
+        Phoenix.PubSub.broadcast(pubsub, topic, msg)
+
+      true ->
+        :ok
+    end
+
+    :ok
+  end
+end

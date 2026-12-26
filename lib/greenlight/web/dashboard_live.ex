@@ -1,0 +1,1572 @@
+defmodule Greenlight.Web.DashboardLive do
+  @moduledoc """
+  Standalone, self-contained Phoenix LiveView dashboard for `Greenlight`.
+
+  Ships its own scoped CSS (`#gl-root`) with light and dark theme support so it
+  renders cleanly inside any Phoenix application without Tailwind or Bootstrap
+  conflicts.
+  """
+
+  use Phoenix.LiveView
+
+  @rule_op_options [
+    {"equals", "equals"},
+    {"not equals", "not_equals"},
+    {"ends with", "ends_with"},
+    {"starts with", "starts_with"},
+    {"contains", "contains"},
+    {"in (comma-separated)", "in"}
+  ]
+
+  @impl true
+  def mount(_params, session, socket) do
+    if connected?(socket) do
+      if pubsub = Greenlight.pubsub() do
+        Phoenix.PubSub.subscribe(pubsub, Greenlight.topic())
+      end
+    end
+
+    entities = Greenlight.entities()
+
+    default_entity_type =
+      case entities do
+        [first | _] -> first.type
+        [] -> nil
+      end
+
+    rule_field_options = Greenlight.rule_field_options()
+
+    default_rule_field =
+      case rule_field_options do
+        [{_label, val} | _] -> val
+        [] -> ""
+      end
+
+    flags = Greenlight.list_flags()
+
+    selected_key =
+      case flags do
+        [first | _] -> first.key
+        [] -> nil
+      end
+
+    initial_override_results =
+      if default_entity_type,
+        do: Greenlight.search_entities(default_entity_type, "", 8),
+        else: []
+
+    initial_lookup_results =
+      if default_entity_type,
+        do: Greenlight.search_entities(default_entity_type, "", 10),
+        else: []
+
+    title = Map.get(session, "greenlight_title", "Greenlight")
+    back_link = Map.get(session, "greenlight_back_link")
+
+    socket =
+      socket
+      |> assign(:page_title, "#{title} · Feature Flags")
+      |> assign(:title, title)
+      |> assign(:back_link, back_link)
+      |> assign(:entities, entities)
+      |> assign(:view_mode, "flags")
+      |> assign(:flags, flags)
+      |> assign(:flag_filter, "")
+      |> assign(:selected_key, selected_key)
+      |> assign(:notice, nil)
+      |> assign(:show_new_form, false)
+      |> assign(:new_flag_key, "")
+      |> assign(:new_flag_description, "")
+      |> assign(:new_flag_error, nil)
+      # Override entity search
+      |> assign(:override_entity_type, default_entity_type)
+      |> assign(:override_search, "")
+      |> assign(:override_note, "")
+      |> assign(:override_results, initial_override_results)
+      # Rule builder
+      |> assign(:rule_field_options, rule_field_options)
+      |> assign(:rule_op_options, @rule_op_options)
+      |> assign(:rule_field, default_rule_field)
+      |> assign(:rule_op, "equals")
+      |> assign(:rule_value, "")
+      |> assign(:rule_error, nil)
+      # Live simulator
+      |> assign(:sim_searches, %{})
+      |> assign(:sim_results, %{})
+      |> assign(:sim_picks, %{})
+      |> assign(:sim_result, nil)
+      # By Entity matrix view
+      |> assign(:lookup_entity_type, default_entity_type)
+      |> assign(:lookup_search, "")
+      |> assign(:lookup_results, initial_lookup_results)
+      |> assign(:selected_entity, nil)
+      |> assign(:entity_flags, [])
+      |> sync_selected_flag_assigns()
+      |> recompute_simulation()
+
+    {:ok, socket}
+  end
+
+  @impl true
+  def handle_info({:greenlight_updated, _key}, socket) do
+    {:noreply, reload_all(socket)}
+  end
+
+  def handle_info(_msg, socket), do: {:noreply, socket}
+
+  # ---------------------------------------------------------------------------
+  # Events
+  # ---------------------------------------------------------------------------
+
+  @impl true
+  def handle_event("dismiss-notice", _params, socket) do
+    {:noreply, assign(socket, :notice, nil)}
+  end
+
+  def handle_event("switch-view", %{"mode" => mode}, socket) when mode in ~w(flags entity) do
+    socket =
+      socket
+      |> assign(:view_mode, mode)
+      |> then(fn s ->
+        if mode == "entity" and is_binary(s.assigns.lookup_entity_type) do
+          results =
+            Greenlight.search_entities(
+              s.assigns.lookup_entity_type,
+              s.assigns.lookup_search,
+              10
+            )
+
+          assign(s, :lookup_results, results)
+        else
+          s
+        end
+      end)
+
+    {:noreply, socket}
+  end
+
+  def handle_event("filter-flags", %{"q" => q}, socket) do
+    {:noreply, assign(socket, :flag_filter, q || "")}
+  end
+
+  def handle_event("select-flag", %{"key" => key}, socket) do
+    socket =
+      socket
+      |> assign(:selected_key, key)
+      |> assign(:rule_error, nil)
+      |> sync_selected_flag_assigns()
+      |> recompute_simulation()
+
+    {:noreply, socket}
+  end
+
+  def handle_event("toggle-new-form", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:show_new_form, not socket.assigns.show_new_form)
+     |> assign(:new_flag_error, nil)}
+  end
+
+  def handle_event("create-flag", %{"key" => key, "description" => desc}, socket) do
+    case Greenlight.create_flag(%{key: key, description: desc, enabled: false}) do
+      {:ok, flag} ->
+        {:noreply,
+         socket
+         |> assign(:show_new_form, false)
+         |> assign(:new_flag_key, "")
+         |> assign(:new_flag_description, "")
+         |> assign(:new_flag_error, nil)
+         |> assign(:selected_key, flag.key)
+         |> reload_all()
+         |> set_notice(:success, "Created flag :#{flag.key}")}
+
+      {:error, cs} ->
+        {:noreply,
+         socket
+         |> assign(:new_flag_key, key)
+         |> assign(:new_flag_description, desc)
+         |> assign(:new_flag_error, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event("toggle-global", %{"key" => key}, socket) do
+    flag = Enum.find(socket.assigns.flags, &(&1.key == key))
+    next_val = not (flag != nil and flag.enabled)
+
+    case Greenlight.set_global(key, next_val) do
+      {:ok, _} ->
+        label = if next_val, do: "enabled globally", else: "disabled globally"
+        {:noreply, socket |> reload_all() |> set_notice(:success, ":#{key} #{label}")}
+
+      {:error, cs} ->
+        {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event("save-description", %{"description" => desc}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.update_flag(key, %{description: desc}) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Updated description for :#{key}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("delete-flag", %{"key" => key}, socket) do
+    if Greenlight.known_flag?(key) do
+      {:noreply, set_notice(socket, :danger, "Registered code flags cannot be deleted.")}
+    else
+      case Greenlight.delete_flag(key) do
+        {:ok, _} ->
+          flags = Greenlight.list_flags()
+
+          next_key =
+            case flags do
+              [first | _] -> first.key
+              [] -> nil
+            end
+
+          {:noreply,
+           socket
+           |> assign(:selected_key, next_key)
+           |> reload_all()
+           |> set_notice(:success, "Deleted flag :#{key}")}
+
+        {:error, _} ->
+          {:noreply, set_notice(socket, :danger, "Could not delete flag.")}
+      end
+    end
+  end
+
+  def handle_event("set-override-entity-type", %{"type" => type}, socket) do
+    if valid_entity_type?(socket.assigns.entities, type) do
+      results = Greenlight.search_entities(type, socket.assigns.override_search, 8)
+
+      {:noreply,
+       socket
+       |> assign(:override_entity_type, type)
+       |> assign(:override_results, results)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("search-override-entities", params, socket) do
+    q = Map.get(params, "q", "")
+    note = Map.get(params, "note", socket.assigns.override_note)
+
+    results =
+      if is_binary(socket.assigns.override_entity_type),
+        do: Greenlight.search_entities(socket.assigns.override_entity_type, q, 8),
+        else: []
+
+    {:noreply,
+     socket
+     |> assign(:override_search, q)
+     |> assign(:override_note, note)
+     |> assign(:override_results, results)}
+  end
+
+  def handle_event(
+        "set-override",
+        %{"entity_type" => type, "entity_id" => id, "enabled" => enabled_str} = params,
+        socket
+      ) do
+    key = Map.get(params, "flag_key") || socket.assigns.selected_key
+    enabled = enabled_str == "true"
+    note = Map.get(params, "note") || socket.assigns.override_note
+    actor = current_actor_label(socket)
+
+    case Greenlight.set_override(key, type, id, enabled, note: note, updated_by: actor) do
+      {:ok, _} ->
+        action = if enabled, do: "Allowed", else: "Denied"
+
+        {:noreply,
+         socket
+         |> assign(:override_note, "")
+         |> reload_all()
+         |> set_notice(:success, "#{action} :#{key} for #{type}")}
+
+      {:error, cs} ->
+        {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event(
+        "delete-override",
+        %{"entity_type" => type, "entity_id" => id} = params,
+        socket
+      ) do
+    key = Map.get(params, "flag_key") || socket.assigns.selected_key
+    {:ok, _} = Greenlight.delete_override(key, type, id)
+
+    {:noreply,
+     socket
+     |> reload_all()
+     |> set_notice(:success, "Removed #{type} override on :#{key}")}
+  end
+
+  def handle_event("update-rule-draft", params, socket) do
+    {:noreply,
+     socket
+     |> assign(:rule_field, Map.get(params, "field", socket.assigns.rule_field))
+     |> assign(:rule_op, Map.get(params, "op", socket.assigns.rule_op))
+     |> assign(:rule_value, Map.get(params, "value", socket.assigns.rule_value))
+     |> assign(:rule_error, nil)}
+  end
+
+  def handle_event("add-rule", %{"field" => field, "op" => op, "value" => value}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.add_rule(key, %{field: field, op: op, value: value}) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> assign(:rule_value, "")
+             |> assign(:rule_error, nil)
+             |> reload_all()
+             |> set_notice(:success, "Added targeting rule to :#{key}")}
+
+          {:error, cs} ->
+            {:noreply, assign(socket, :rule_error, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("remove-rule", %{"rule_id" => rule_id}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.remove_rule(key, rule_id) do
+          {:ok, _} ->
+            {:noreply, socket |> reload_all() |> set_notice(:success, "Removed targeting rule")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event(
+        "save-rollout",
+        %{"rollout_percentage" => pct_str, "rollout_by" => by},
+        socket
+      ) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        pct =
+          case Integer.parse(to_string(pct_str)) do
+            {n, _} -> max(0, min(100, n))
+            :error -> 0
+          end
+
+        case Greenlight.update_flag(key, %{rollout_percentage: pct, rollout_by: by}) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Updated rollout to #{pct}% by #{by}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("sim-search", %{"entity_type" => type, "q" => q}, socket) do
+    results =
+      if String.trim(q) == "", do: [], else: Greenlight.search_entities(type, q, 6)
+
+    {:noreply,
+     socket
+     |> assign(:sim_searches, Map.put(socket.assigns.sim_searches, type, q))
+     |> assign(:sim_results, Map.put(socket.assigns.sim_results, type, results))}
+  end
+
+  def handle_event("sim-pick", %{"entity_type" => type, "id" => id, "label" => label}, socket) do
+    {:noreply,
+     socket
+     |> assign(:sim_picks, Map.put(socket.assigns.sim_picks, type, %{id: id, label: label}))
+     |> assign(:sim_searches, Map.delete(socket.assigns.sim_searches, type))
+     |> assign(:sim_results, Map.delete(socket.assigns.sim_results, type))
+     |> recompute_simulation()}
+  end
+
+  def handle_event("sim-clear", %{"entity_type" => type}, socket) do
+    {:noreply,
+     socket
+     |> assign(:sim_picks, Map.delete(socket.assigns.sim_picks, type))
+     |> recompute_simulation()}
+  end
+
+  def handle_event("set-lookup-entity-type", %{"type" => type}, socket) do
+    if valid_entity_type?(socket.assigns.entities, type) do
+      results = Greenlight.search_entities(type, socket.assigns.lookup_search, 10)
+
+      {:noreply,
+       socket
+       |> assign(:lookup_entity_type, type)
+       |> assign(:lookup_results, results)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("search-lookup-entities", %{"q" => q}, socket) do
+    results =
+      if is_binary(socket.assigns.lookup_entity_type),
+        do: Greenlight.search_entities(socket.assigns.lookup_entity_type, q, 10),
+        else: []
+
+    {:noreply,
+     socket
+     |> assign(:lookup_search, q || "")
+     |> assign(:lookup_results, results)}
+  end
+
+  def handle_event("select-lookup-entity", %{"type" => type, "id" => id}, socket) do
+    case Greenlight.flags_for_entity(type, id) do
+      {:ok, %{entity: entity, flags: entity_flags}} ->
+        {:noreply,
+         socket
+         |> assign(:selected_entity, entity)
+         |> assign(:entity_flags, entity_flags)}
+
+      {:error, :not_found} ->
+        {:noreply, set_notice(socket, :danger, "Entity not found.")}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Render (100% self-contained scoped CSS — zero Tailwind/Bootstrap dependency)
+  # ---------------------------------------------------------------------------
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <div id="gl-root">
+      <style>
+        #gl-root {
+          --gl-bg: #f8fafc;
+          --gl-card: #ffffff;
+          --gl-subtle: #f1f5f9;
+          --gl-border: #e2e8f0;
+          --gl-border-strong: #cbd5e1;
+          --gl-text: #0f172a;
+          --gl-muted: #64748b;
+          --gl-accent: #10b981;
+          --gl-accent-hover: #059669;
+          --gl-accent-soft: rgba(16, 185, 129, 0.12);
+          --gl-accent-text: #047857;
+          --gl-warn-soft: rgba(245, 158, 11, 0.14);
+          --gl-warn-text: #b45309;
+          --gl-danger: #ef4444;
+          --gl-danger-soft: rgba(239, 68, 68, 0.12);
+          --gl-danger-text: #b91c1c;
+          --gl-info-soft: rgba(14, 165, 233, 0.12);
+          --gl-info-text: #0369a1;
+          --gl-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+          min-height: 100vh;
+          background: var(--gl-bg);
+          color: var(--gl-text);
+          font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+          font-size: 13px;
+          line-height: 1.45;
+          -webkit-font-smoothing: antialiased;
+        }
+        html.dark #gl-root {
+          --gl-bg: #090d16;
+          --gl-card: #111827;
+          --gl-subtle: #1e293b;
+          --gl-border: #1f2937;
+          --gl-border-strong: #334155;
+          --gl-text: #f8fafc;
+          --gl-muted: #94a3b8;
+          --gl-accent: #10b981;
+          --gl-accent-hover: #34d399;
+          --gl-accent-soft: rgba(16, 185, 129, 0.16);
+          --gl-accent-text: #34d399;
+          --gl-warn-soft: rgba(245, 158, 11, 0.16);
+          --gl-warn-text: #fbbf24;
+          --gl-danger-soft: rgba(239, 68, 68, 0.16);
+          --gl-danger-text: #f87171;
+          --gl-info-soft: rgba(56, 189, 248, 0.15);
+          --gl-info-text: #38bdf8;
+          --gl-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        }
+        #gl-root *, #gl-root *::before, #gl-root *::after { box-sizing: border-box; }
+        #gl-root .gl-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+        #gl-root .gl-header {
+          position: sticky; top: 0; z-index: 30;
+          background: var(--gl-card);
+          border-bottom: 1px solid var(--gl-border);
+        }
+        #gl-root .gl-header-inner {
+          max-width: 1200px; margin: 0 auto; padding: 12px 20px;
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+        }
+        #gl-root .gl-brand { display: flex; align-items: center; gap: 10px; }
+        #gl-root .gl-dot {
+          width: 10px; height: 10px; border-radius: 9999px;
+          background: var(--gl-accent);
+          box-shadow: 0 0 0 3px var(--gl-accent-soft);
+          display: inline-block;
+        }
+        #gl-root .gl-title { font-size: 15px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+        #gl-root .gl-back {
+          color: var(--gl-muted); text-decoration: none; font-size: 12px; font-weight: 500;
+        }
+        #gl-root .gl-back:hover { color: var(--gl-text); }
+        #gl-root .gl-sep { color: var(--gl-border-strong); }
+        #gl-root .gl-main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+        #gl-root .gl-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start; }
+        #gl-root .gl-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+        @media (max-width: 900px) {
+          #gl-root .gl-grid, #gl-root .gl-two-col { grid-template-columns: 1fr; }
+        }
+        #gl-root .gl-card {
+          background: var(--gl-card);
+          border: 1px solid var(--gl-border);
+          border-radius: 12px;
+          padding: 18px;
+          box-shadow: var(--gl-shadow);
+          margin-bottom: 16px;
+        }
+        #gl-root .gl-card-title { font-size: 14px; font-weight: 600; margin: 0 0 2px 0; }
+        #gl-root .gl-muted { color: var(--gl-muted); font-size: 12px; }
+        #gl-root .gl-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+        #gl-root .gl-row-start { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+        #gl-root .gl-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        #gl-root .gl-stack { display: flex; flex-direction: column; gap: 8px; }
+        #gl-root .gl-input, #gl-root .gl-select {
+          width: 100%; padding: 7px 10px; border-radius: 8px;
+          border: 1px solid var(--gl-border);
+          background: var(--gl-bg); color: var(--gl-text);
+          font-size: 12.5px; outline: none;
+        }
+        #gl-root .gl-input:focus, #gl-root .gl-select:focus {
+          border-color: var(--gl-accent);
+          box-shadow: 0 0 0 2px var(--gl-accent-soft);
+        }
+        #gl-root .gl-btn {
+          display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+          padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+          border: 1px solid var(--gl-border); background: var(--gl-card); color: var(--gl-text);
+          cursor: pointer; transition: all 0.12s ease; white-space: nowrap;
+        }
+        #gl-root .gl-btn:hover { background: var(--gl-subtle); }
+        #gl-root .gl-btn-primary {
+          background: var(--gl-accent); border-color: var(--gl-accent); color: #ffffff;
+        }
+        #gl-root .gl-btn-primary:hover { background: var(--gl-accent-hover); border-color: var(--gl-accent-hover); }
+        #gl-root .gl-btn-allow {
+          border-color: rgba(16, 185, 129, 0.4); background: var(--gl-accent-soft); color: var(--gl-accent-text);
+        }
+        #gl-root .gl-btn-allow:hover { background: rgba(16, 185, 129, 0.22); }
+        #gl-root .gl-btn-deny {
+          border-color: rgba(239, 68, 68, 0.4); background: var(--gl-danger-soft); color: var(--gl-danger-text);
+        }
+        #gl-root .gl-btn-deny:hover { background: rgba(239, 68, 68, 0.22); }
+        #gl-root .gl-btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+        #gl-root .gl-seg {
+          display: inline-flex; background: var(--gl-subtle);
+          border: 1px solid var(--gl-border); border-radius: 8px; padding: 2px; gap: 2px;
+        }
+        #gl-root .gl-seg button {
+          border: none; background: transparent; color: var(--gl-muted);
+          padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+        }
+        #gl-root .gl-seg button.is-active {
+          background: var(--gl-card); color: var(--gl-text); box-shadow: var(--gl-shadow);
+        }
+        #gl-root .gl-seg button.is-allow { background: var(--gl-accent); color: #fff; }
+        #gl-root .gl-seg button.is-deny { background: var(--gl-danger); color: #fff; }
+        #gl-root .gl-badge {
+          display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 9999px;
+          font-size: 10.5px; font-weight: 600; background: var(--gl-subtle); color: var(--gl-muted);
+        }
+        #gl-root .gl-badge-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
+        #gl-root .gl-badge-warn { background: var(--gl-warn-soft); color: var(--gl-warn-text); }
+        #gl-root .gl-badge-deny { background: var(--gl-danger-soft); color: var(--gl-danger-text); }
+        #gl-root .gl-badge-info { background: var(--gl-info-soft); color: var(--gl-info-text); }
+        #gl-root .gl-flag-item {
+          background: var(--gl-card); border: 1px solid var(--gl-border); border-radius: 10px;
+          padding: 12px 14px; cursor: pointer; transition: border-color 0.12s ease;
+        }
+        #gl-root .gl-flag-item:hover { border-color: var(--gl-border-strong); }
+        #gl-root .gl-flag-item.is-selected {
+          border-color: var(--gl-accent); box-shadow: 0 0 0 1px var(--gl-accent);
+        }
+        #gl-root .gl-switch {
+          position: relative; width: 38px; height: 21px; border-radius: 9999px; border: none;
+          background: var(--gl-border-strong); cursor: pointer; transition: background 0.15s ease; flex-shrink: 0;
+        }
+        #gl-root .gl-switch.is-on { background: var(--gl-accent); }
+        #gl-root .gl-switch::after {
+          content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px;
+          border-radius: 9999px; background: #fff; transition: transform 0.15s ease;
+        }
+        #gl-root .gl-switch.is-on::after { transform: translateX(17px); }
+        #gl-root .gl-list {
+          border: 1px solid var(--gl-border); border-radius: 9px; overflow: hidden;
+          background: var(--gl-bg);
+        }
+        #gl-root .gl-list-row {
+          padding: 9px 12px; display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--gl-border);
+        }
+        #gl-root .gl-list-row:last-child { border-bottom: none; }
+        #gl-root .gl-list-btn {
+          width: 100%; text-align: left; border: none; background: transparent; color: var(--gl-text);
+          padding: 9px 12px; display: flex; align-items: center; justify-content: space-between;
+          gap: 8px; cursor: pointer; border-bottom: 1px solid var(--gl-border); font-size: 12.5px;
+        }
+        #gl-root .gl-list-btn:last-child { border-bottom: none; }
+        #gl-root .gl-list-btn:hover { background: var(--gl-subtle); }
+        #gl-root .gl-list-btn.is-active { background: var(--gl-accent-soft); font-weight: 600; }
+        #gl-root .gl-notice {
+          border-radius: 10px; padding: 9px 14px; margin-bottom: 16px;
+          display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 500;
+        }
+        #gl-root .gl-notice-success {
+          background: var(--gl-accent-soft); color: var(--gl-accent-text); border: 1px solid rgba(16, 185, 129, 0.3);
+        }
+        #gl-root .gl-notice-danger {
+          background: var(--gl-danger-soft); color: var(--gl-danger-text); border: 1px solid rgba(239, 68, 68, 0.3);
+        }
+        #gl-root .gl-empty {
+          border: 1px dashed var(--gl-border-strong); border-radius: 9px;
+          padding: 18px; text-align: center; color: var(--gl-muted); font-size: 12px;
+        }
+        #gl-root .gl-form-grid { display: grid; gap: 8px; }
+        #gl-root .gl-section-label {
+          font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+          color: var(--gl-muted); margin: 14px 0 8px 0;
+        }
+        #gl-root .gl-sim-result {
+          margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+          display: flex; align-items: center; justify-content: space-between; font-size: 12px;
+        }
+        #gl-root .gl-sim-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
+        #gl-root .gl-sim-off { background: var(--gl-subtle); color: var(--gl-muted); }
+      </style>
+
+      <%!-- Top Bar --%>
+      <header class="gl-header">
+        <div class="gl-header-inner">
+          <div class="gl-brand">
+            <%= if @back_link do %>
+              <a href={@back_link["href"]} class="gl-back">← <%= @back_link["label"] %></a>
+              <span class="gl-sep">/</span>
+            <% end %>
+            <span class="gl-dot"></span>
+            <h1 class="gl-title"><%= @title %></h1>
+            <span class="gl-badge"><%= length(@flags) %> flags</span>
+          </div>
+
+          <div class="gl-flex">
+            <%= if @entities != [] do %>
+              <div id="flags-view-switcher" class="gl-seg">
+                <button
+                  type="button"
+                  id="view-tab-flags"
+                  phx-click="switch-view"
+                  phx-value-mode="flags"
+                  class={if @view_mode == "flags", do: "is-active", else: ""}
+                >
+                  Flags
+                </button>
+                <button
+                  type="button"
+                  id="view-tab-entity"
+                  phx-click="switch-view"
+                  phx-value-mode="entity"
+                  class={if @view_mode == "entity", do: "is-active", else: ""}
+                >
+                  <%= entity_tab_label(@entities) %>
+                </button>
+              </div>
+            <% end %>
+
+            <button
+              type="button"
+              id="new-flag-btn"
+              phx-click="toggle-new-form"
+              class="gl-btn gl-btn-primary"
+            >
+              + New Flag
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="gl-main">
+        <%!-- Notice Banner --%>
+        <%= if @notice do %>
+          <div id="flags-notice" class={"gl-notice gl-notice-#{@notice.kind}"}>
+            <span><%= @notice.message %></span>
+            <button
+              type="button"
+              phx-click="dismiss-notice"
+              style="border:none;background:transparent;color:inherit;cursor:pointer;font-size:15px;line-height:1;"
+            >
+              &times;
+            </button>
+          </div>
+        <% end %>
+
+        <%!-- Create Flag Card --%>
+        <%= if @show_new_form do %>
+          <section id="new-flag-card" class="gl-card" style="border-color: var(--gl-accent);">
+            <div class="gl-row" style="margin-bottom: 12px;">
+              <h2 class="gl-card-title">Create Feature Flag</h2>
+              <button type="button" phx-click="toggle-new-form" class="gl-btn gl-btn-sm">&times;</button>
+            </div>
+
+            <form
+              id="create-flag-form"
+              phx-submit="create-flag"
+              class="gl-form-grid"
+              style="grid-template-columns: minmax(180px, 1fr) minmax(220px, 2fr) auto;"
+            >
+              <input
+                type="text"
+                name="key"
+                value={@new_flag_key}
+                placeholder="flag_key (e.g. new_editor)"
+                required
+                class="gl-input gl-mono"
+              />
+              <input
+                type="text"
+                name="description"
+                value={@new_flag_description}
+                placeholder="What does this flag control?"
+                class="gl-input"
+              />
+              <button type="submit" class="gl-btn gl-btn-primary">Create</button>
+            </form>
+
+            <%= if @new_flag_error do %>
+              <p id="new-flag-error" style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
+                <%= @new_flag_error %>
+              </p>
+            <% end %>
+          </section>
+        <% end %>
+
+        <%!-- ===================== VIEW 1: FLAGS MASTER-DETAIL ===================== --%>
+        <%= if @view_mode == "flags" do %>
+          <div class="gl-grid">
+            <%!-- Left Sidebar --%>
+            <aside class="gl-stack">
+              <form phx-change="filter-flags">
+                <input
+                  type="text"
+                  name="q"
+                  value={@flag_filter}
+                  placeholder="Filter flags..."
+                  phx-debounce="150"
+                  class="gl-input"
+                />
+              </form>
+
+              <div id="flags-list" class="gl-stack">
+                <%= for flag <- filtered_flags(@flags, @flag_filter) do %>
+                  <% {badge_label, badge_class} = flag_status_badge(flag) %>
+                  <div
+                    id={"flag-row-#{flag.key}"}
+                    phx-click="select-flag"
+                    phx-value-key={flag.key}
+                    class={"gl-flag-item #{if @selected_key == flag.key, do: "is-selected", else: ""}"}
+                  >
+                    <div class="gl-row-start">
+                      <div style="min-width: 0;">
+                        <div class="gl-flex">
+                          <strong class="gl-mono" style="font-size: 12.5px;">:<%= flag.key %></strong>
+                          <span class={"gl-badge #{badge_class}"}><%= badge_label %></span>
+                        </div>
+                        <%= if flag.description != "" do %>
+                          <div class="gl-muted" style="margin-top: 4px;"><%= flag.description %></div>
+                        <% end %>
+                      </div>
+
+                      <button
+                        type="button"
+                        id={"quick-toggle-#{flag.key}"}
+                        phx-click="toggle-global"
+                        phx-value-key={flag.key}
+                        title={if flag.enabled, do: "Disable globally", else: "Enable globally"}
+                        class={"gl-switch #{if flag.enabled, do: "is-on", else: ""}"}
+                      />
+                    </div>
+
+                    <div class="gl-muted" style="margin-top: 8px; font-size: 11px;">
+                      <%= length(flag.overrides) %> override<%= if length(flag.overrides) == 1, do: "", else: "s" %>
+                      · <%= length(flag.rules) %> rule<%= if length(flag.rules) == 1, do: "", else: "s" %>
+                      <%= if flag.rollout_percentage > 0 do %>
+                        · <%= flag.rollout_percentage %>% (<%= flag.rollout_by %>)
+                      <% end %>
+                    </div>
+                  </div>
+                <% end %>
+
+                <%= if filtered_flags(@flags, @flag_filter) == [] do %>
+                  <div class="gl-empty">No matching flags.</div>
+                <% end %>
+              </div>
+            </aside>
+
+            <%!-- Right Detail Panel --%>
+            <section>
+              <%= if is_nil(@selected_flag) do %>
+                <div class="gl-card">
+                  <div class="gl-empty">Select a feature flag or create a new one to configure targeting.</div>
+                </div>
+              <% else %>
+                <div id="flag-detail-panel">
+                  <%!-- 1. Header & Global Switch --%>
+                  <div class="gl-card">
+                    <div class="gl-row-start">
+                      <div>
+                        <div class="gl-flex">
+                          <h2 class="gl-mono" style="margin: 0; font-size: 16px;">:<%= @selected_flag.key %></h2>
+                          <span class={"gl-badge #{if @selected_flag.registered?, do: "gl-badge-info", else: ""}"}>
+                            <%= if @selected_flag.registered?, do: "Registered", else: "Custom" %>
+                          </span>
+                        </div>
+                        <div class="gl-muted" style="margin-top: 4px;">
+                          <%= precedence_label(@entities) %>
+                        </div>
+                      </div>
+
+                      <div class="gl-flex">
+                        <button
+                          type="button"
+                          id="detail-global-toggle"
+                          phx-click="toggle-global"
+                          phx-value-key={@selected_flag.key}
+                          class={"gl-btn #{if @selected_flag.enabled, do: "gl-btn-allow", else: ""}"}
+                        >
+                          <%= if @selected_flag.enabled, do: "Global: ON", else: "Global: OFF" %>
+                        </button>
+
+                        <%= unless @selected_flag.registered? do %>
+                          <button
+                            type="button"
+                            id="delete-flag-btn"
+                            phx-click="delete-flag"
+                            phx-value-key={@selected_flag.key}
+                            data-confirm={"Delete flag :#{@selected_flag.key} and all its overrides?"}
+                            class="gl-btn gl-btn-deny"
+                          >
+                            Delete
+                          </button>
+                        <% end %>
+                      </div>
+                    </div>
+
+                    <form
+                      phx-submit="save-description"
+                      class="gl-form-grid"
+                      style="grid-template-columns: 1fr auto; margin-top: 14px;"
+                    >
+                      <input
+                        type="text"
+                        name="description"
+                        value={@selected_flag.description}
+                        placeholder="Add a description for what this flag controls..."
+                        class="gl-input"
+                      />
+                      <button type="submit" class="gl-btn">Save Note</button>
+                    </form>
+                  </div>
+
+                  <%!-- 2. Entity Overrides --%>
+                  <div id="overrides-card" class="gl-card">
+                    <div class="gl-row" style="margin-bottom: 12px;">
+                      <div>
+                        <h3 class="gl-card-title"><%= overrides_heading(@entities) %></h3>
+                        <div class="gl-muted">
+                          Allow or Deny this flag for specific targets. Overrides always win over global &amp; rules.
+                        </div>
+                      </div>
+
+                      <%= if @entities != [] do %>
+                        <div class="gl-seg">
+                          <%= for entity <- @entities do %>
+                            <button
+                              type="button"
+                              id={"override-type-#{entity.type}"}
+                              phx-click="set-override-entity-type"
+                              phx-value-type={entity.type}
+                              class={if @override_entity_type == entity.type, do: "is-active", else: ""}
+                            >
+                              <%= entity.title %>
+                            </button>
+                          <% end %>
+                        </div>
+                      <% end %>
+                    </div>
+
+                    <%= if @entities != [] do %>
+                      <form
+                        id="override-search-form"
+                        phx-change="search-override-entities"
+                        phx-submit="search-override-entities"
+                        class="gl-form-grid"
+                        style="grid-template-columns: 3fr 2fr; margin-bottom: 10px;"
+                      >
+                        <input
+                          type="text"
+                          id="override-search-input"
+                          name="q"
+                          value={@override_search}
+                          phx-debounce="150"
+                          placeholder={search_placeholder(@entities, @override_entity_type)}
+                          class="gl-input"
+                        />
+                        <input
+                          type="text"
+                          name="note"
+                          value={@override_note}
+                          phx-debounce="150"
+                          placeholder="Optional note (e.g. Beta partner)"
+                          class="gl-input"
+                        />
+                      </form>
+
+                      <div id="override-search-results" class="gl-list">
+                        <%= for entity <- @override_results do %>
+                          <% existing = override_for_entity(@selected_flag, entity.entity_type, entity.id) %>
+                          <div id={"override-pick-#{entity.entity_type}-#{entity.id}"} class="gl-list-row">
+                            <div class="gl-flex">
+                              <strong><%= entity.label %></strong>
+                              <%= for badge <- entity.badges do %>
+                                <span class="gl-badge"><%= badge %></span>
+                              <% end %>
+                              <%= if existing do %>
+                                <span class={"gl-badge #{if existing.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
+                                  <%= if existing.enabled, do: "Allowed", else: "Denied" %>
+                                </span>
+                              <% end %>
+                            </div>
+
+                            <div class="gl-flex">
+                              <button
+                                type="button"
+                                id={"allow-#{entity.entity_type}-#{entity.id}"}
+                                phx-click="set-override"
+                                phx-value-entity_type={entity.entity_type}
+                                phx-value-entity_id={entity.id}
+                                phx-value-enabled="true"
+                                class="gl-btn gl-btn-sm gl-btn-allow"
+                              >
+                                Allow
+                              </button>
+                              <button
+                                type="button"
+                                id={"deny-#{entity.entity_type}-#{entity.id}"}
+                                phx-click="set-override"
+                                phx-value-entity_type={entity.entity_type}
+                                phx-value-entity_id={entity.id}
+                                phx-value-enabled="false"
+                                class="gl-btn gl-btn-sm gl-btn-deny"
+                              >
+                                Deny
+                              </button>
+                            </div>
+                          </div>
+                        <% end %>
+
+                        <%= if @override_results == [] do %>
+                          <div style="padding: 12px; text-align: center;" class="gl-muted">
+                            No matching records found.
+                          </div>
+                        <% end %>
+                      </div>
+                    <% else %>
+                      <form
+                        id="raw-override-form"
+                        phx-submit="set-override"
+                        class="gl-form-grid"
+                        style="grid-template-columns: 1fr 2fr auto auto;"
+                      >
+                        <input type="text" name="entity_type" placeholder="type (e.g. user)" required class="gl-input gl-mono" />
+                        <input type="text" name="entity_id" placeholder="entity ID" required class="gl-input gl-mono" />
+                        <select name="enabled" class="gl-select">
+                          <option value="true">Allow</option>
+                          <option value="false">Deny</option>
+                        </select>
+                        <button type="submit" class="gl-btn gl-btn-primary">Set</button>
+                      </form>
+                    <% end %>
+
+                    <div class="gl-section-label">
+                      Active Overrides (<%= length(@selected_flag.overrides) %>)
+                    </div>
+
+                    <%= if @selected_flag.overrides == [] do %>
+                      <div class="gl-empty">No overrides set for :<%= @selected_flag.key %>.</div>
+                    <% else %>
+                      <div id="active-overrides-list" class="gl-list">
+                        <%= for o <- @selected_flag.overrides do %>
+                          <div id={"active-override-#{o.entity_type}-#{o.entity_id}"} class="gl-list-row">
+                            <div>
+                              <div class="gl-flex">
+                                <span class={"gl-badge #{if o.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
+                                  <%= if o.enabled, do: "ALLOW", else: "DENY" %>
+                                </span>
+                                <strong><%= o.entity.label %></strong>
+                                <span class="gl-badge"><%= o.entity_type %></span>
+                              </div>
+                              <%= if o.note || o.updated_by do %>
+                                <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
+                                  <%= if o.note, do: o.note %>
+                                  <%= if o.note && o.updated_by, do: " · " %>
+                                  <%= if o.updated_by, do: "by #{o.updated_by}" %>
+                                </div>
+                              <% end %>
+                            </div>
+
+                            <div class="gl-flex">
+                              <button
+                                type="button"
+                                phx-click="set-override"
+                                phx-value-entity_type={o.entity_type}
+                                phx-value-entity_id={o.entity_id}
+                                phx-value-enabled={if o.enabled, do: "false", else: "true"}
+                                class="gl-btn gl-btn-sm"
+                              >
+                                Switch to <%= if o.enabled, do: "Deny", else: "Allow" %>
+                              </button>
+                              <button
+                                type="button"
+                                id={"remove-override-#{o.entity_type}-#{o.entity_id}"}
+                                phx-click="delete-override"
+                                phx-value-entity_type={o.entity_type}
+                                phx-value-entity_id={o.entity_id}
+                                class="gl-btn gl-btn-sm gl-btn-deny"
+                                title="Remove override"
+                              >
+                                &times;
+                              </button>
+                            </div>
+                          </div>
+                        <% end %>
+                      </div>
+                    <% end %>
+                  </div>
+
+                  <%!-- 3. Targeting Rules --%>
+                  <div id="rules-card" class="gl-card">
+                    <h3 class="gl-card-title">Targeting Rules</h3>
+                    <div class="gl-muted" style="margin-bottom: 12px;">
+                      Enable automatically when any rule matches. No deploy needed.
+                    </div>
+
+                    <%= if @selected_flag.rules != [] do %>
+                      <div id="active-rules-list" class="gl-list" style="margin-bottom: 12px;">
+                        <%= for rule <- @selected_flag.rules do %>
+                          <div id={"rule-row-#{rule["id"]}"} class="gl-list-row">
+                            <div class="gl-flex gl-mono" style="font-size: 12px;">
+                              <span class="gl-badge"><%= rule["field"] %></span>
+                              <span class="gl-muted"><%= rule["op"] %></span>
+                              <span class="gl-badge gl-badge-info">"<%= rule["value"] %>"</span>
+                            </div>
+                            <button
+                              type="button"
+                              phx-click="remove-rule"
+                              phx-value-rule_id={rule["id"]}
+                              class="gl-btn gl-btn-sm gl-btn-deny"
+                              title="Remove rule"
+                            >
+                              &times;
+                            </button>
+                          </div>
+                        <% end %>
+                      </div>
+                    <% end %>
+
+                    <form
+                      id="add-rule-form"
+                      phx-change="update-rule-draft"
+                      phx-submit="add-rule"
+                      class="gl-form-grid"
+                      style="grid-template-columns: 2fr 1.3fr 1.5fr auto;"
+                    >
+                      <%= if @rule_field_options != [] do %>
+                        <select name="field" class="gl-select">
+                          <%= for {label, val} <- @rule_field_options do %>
+                            <option value={val} selected={@rule_field == val}><%= label %></option>
+                          <% end %>
+                        </select>
+                      <% else %>
+                        <input
+                          type="text"
+                          name="field"
+                          value={@rule_field}
+                          placeholder="entity.attribute"
+                          class="gl-input gl-mono"
+                        />
+                      <% end %>
+
+                      <select name="op" class="gl-select">
+                        <%= for {label, val} <- @rule_op_options do %>
+                          <option value={val} selected={@rule_op == val}><%= label %></option>
+                        <% end %>
+                      </select>
+
+                      <input
+                        type="text"
+                        name="value"
+                        value={@rule_value}
+                        placeholder="Value..."
+                        class="gl-input"
+                      />
+
+                      <button type="submit" class="gl-btn">Add Rule</button>
+                    </form>
+
+                    <%= if @rule_error do %>
+                      <p style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
+                        <%= @rule_error %>
+                      </p>
+                    <% end %>
+                  </div>
+
+                  <%!-- 4. Percentage Rollout & Simulator --%>
+                  <div class="gl-two-col">
+                    <div id="rollout-card" class="gl-card">
+                      <h3 class="gl-card-title">Percentage Rollout</h3>
+                      <div class="gl-muted" style="margin-bottom: 12px;">
+                        Deterministic sticky rollout by entity.
+                      </div>
+
+                      <form id="rollout-form" phx-submit="save-rollout" class="gl-stack">
+                        <div class="gl-form-grid" style="grid-template-columns: 90px 1fr;">
+                          <input
+                            type="number"
+                            name="rollout_percentage"
+                            min="0"
+                            max="100"
+                            value={@selected_flag.rollout_percentage}
+                            class="gl-input gl-mono"
+                          />
+                          <select name="rollout_by" class="gl-select">
+                            <%= if @entities != [] do %>
+                              <%= for entity <- @entities do %>
+                                <option
+                                  value={entity.type}
+                                  selected={@selected_flag.rollout_by == entity.type}
+                                >
+                                  Sticky by <%= entity.singular %>
+                                </option>
+                              <% end %>
+                            <% else %>
+                              <option value="entity" selected>Sticky by Entity</option>
+                            <% end %>
+                          </select>
+                        </div>
+                        <div>
+                          <button type="submit" class="gl-btn">Save Rollout</button>
+                        </div>
+                      </form>
+                    </div>
+
+                    <div id="simulator-card" class="gl-card">
+                      <h3 class="gl-card-title">Test Evaluation</h3>
+                      <div class="gl-muted" style="margin-bottom: 12px;">
+                        Check what :<%= @selected_flag.key %> resolves to and why.
+                      </div>
+
+                      <div class="gl-stack">
+                        <%= for entity <- @entities do %>
+                          <% picked = Map.get(@sim_picks, entity.type) %>
+                          <% search_q = Map.get(@sim_searches, entity.type, "") %>
+                          <% search_res = Map.get(@sim_results, entity.type, []) %>
+
+                          <div>
+                            <%= if picked do %>
+                              <div class="gl-list-row" style="border: 1px solid var(--gl-border); border-radius: 8px; background: var(--gl-bg);">
+                                <span>
+                                  <span class="gl-muted"><%= entity.singular %>:</span>
+                                  <strong><%= picked.label %></strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  phx-click="sim-clear"
+                                  phx-value-entity_type={entity.type}
+                                  class="gl-btn gl-btn-sm gl-btn-deny"
+                                >
+                                  &times;
+                                </button>
+                              </div>
+                            <% else %>
+                              <form phx-change="sim-search">
+                                <input type="hidden" name="entity_type" value={entity.type} />
+                                <input
+                                  type="text"
+                                  name="q"
+                                  value={search_q}
+                                  phx-debounce="150"
+                                  placeholder={"Pick #{String.downcase(entity.singular)} (optional)..."}
+                                  class="gl-input"
+                                />
+                              </form>
+                              <%= if search_res != [] do %>
+                                <div class="gl-list" style="margin-top: 4px;">
+                                  <%= for item <- search_res do %>
+                                    <button
+                                      type="button"
+                                      phx-click="sim-pick"
+                                      phx-value-entity_type={entity.type}
+                                      phx-value-id={item.id}
+                                      phx-value-label={item.label}
+                                      class="gl-list-btn"
+                                    >
+                                      <span><%= item.label %></span>
+                                    </button>
+                                  <% end %>
+                                </div>
+                              <% end %>
+                            <% end %>
+                          </div>
+                        <% end %>
+                      </div>
+
+                      <%= if @sim_result do %>
+                        <div
+                          id="sim-result-box"
+                          class={"gl-sim-result #{if @sim_result.enabled?, do: "gl-sim-on", else: "gl-sim-off"}"}
+                        >
+                          <strong><%= if @sim_result.enabled?, do: "ENABLED", else: "DISABLED" %></strong>
+                          <span class="gl-mono" style="font-size: 11px;"><%= @sim_result.reason %></span>
+                        </div>
+                      <% end %>
+                    </div>
+                  </div>
+                </div>
+              <% end %>
+            </section>
+          </div>
+        <% end %>
+
+        <%!-- ===================== VIEW 2: BY ENTITY MATRIX ===================== --%>
+        <%= if @view_mode == "entity" and @entities != [] do %>
+          <div id="entity-lookup-view" class="gl-grid">
+            <aside class="gl-stack">
+              <div class="gl-seg" style="width: 100%;">
+                <%= for entity <- @entities do %>
+                  <button
+                    type="button"
+                    id={"lookup-type-#{entity.type}"}
+                    phx-click="set-lookup-entity-type"
+                    phx-value-type={entity.type}
+                    style="flex: 1;"
+                    class={if @lookup_entity_type == entity.type, do: "is-active", else: ""}
+                  >
+                    <%= entity.title %>
+                  </button>
+                <% end %>
+              </div>
+
+              <form phx-change="search-lookup-entities">
+                <input
+                  type="text"
+                  id="lookup-search-input"
+                  name="q"
+                  value={@lookup_search}
+                  phx-debounce="150"
+                  placeholder={search_placeholder(@entities, @lookup_entity_type)}
+                  class="gl-input"
+                />
+              </form>
+
+              <div id="lookup-results-list" class="gl-list">
+                <%= for entity <- @lookup_results do %>
+                  <button
+                    type="button"
+                    id={"lookup-entity-#{entity.entity_type}-#{entity.id}"}
+                    phx-click="select-lookup-entity"
+                    phx-value-type={entity.entity_type}
+                    phx-value-id={entity.id}
+                    class={"gl-list-btn #{if @selected_entity && @selected_entity.id == entity.id && @selected_entity.entity_type == entity.entity_type, do: "is-active", else: ""}"}
+                  >
+                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                      <%= entity.label %>
+                    </span>
+                    <%= if entity.subtitle != "" do %>
+                      <span class="gl-badge"><%= entity.subtitle %></span>
+                    <% end %>
+                  </button>
+                <% end %>
+
+                <%= if @lookup_results == [] do %>
+                  <div style="padding: 14px; text-align: center;" class="gl-muted">
+                    No matching records.
+                  </div>
+                <% end %>
+              </div>
+            </aside>
+
+            <section>
+              <%= if is_nil(@selected_entity) do %>
+                <div class="gl-card">
+                  <div class="gl-empty">
+                    Pick a record on the left to inspect and toggle every feature flag for it in one place.
+                  </div>
+                </div>
+              <% else %>
+                <div id="entity-flags-matrix" class="gl-card" style="padding: 0; overflow: hidden;">
+                  <div style="padding: 16px 18px; border-bottom: 1px solid var(--gl-border);">
+                    <div class="gl-flex">
+                      <strong style="font-size: 14px;"><%= @selected_entity.label %></strong>
+                      <span class="gl-badge" style="text-transform: uppercase;">
+                        <%= @selected_entity.entity_type %>
+                      </span>
+                    </div>
+                    <div class="gl-mono gl-muted" style="font-size: 11px; margin-top: 2px;">
+                      <%= @selected_entity.id %>
+                    </div>
+                  </div>
+
+                  <div>
+                    <%= for row <- @entity_flags do %>
+                      <div
+                        id={"entity-flag-row-#{row.flag.key}"}
+                        class="gl-list-row"
+                        style="padding: 13px 18px; background: var(--gl-card);"
+                      >
+                        <div>
+                          <div class="gl-flex">
+                            <strong class="gl-mono">:<%= row.flag.key %></strong>
+                            <span class={"gl-badge #{if row.effective_enabled, do: "gl-badge-on", else: ""}"}>
+                              <%= if row.effective_enabled, do: "ON", else: "OFF" %>
+                            </span>
+                            <span class="gl-muted">
+                              via <%= Greenlight.format_reason(row.reason) %>
+                            </span>
+                          </div>
+                          <%= if row.flag.description != "" do %>
+                            <div class="gl-muted" style="margin-top: 3px;"><%= row.flag.description %></div>
+                          <% end %>
+                        </div>
+
+                        <div class="gl-seg">
+                          <button
+                            type="button"
+                            id={"matrix-allow-#{row.flag.key}"}
+                            phx-click="set-override"
+                            phx-value-flag_key={row.flag.key}
+                            phx-value-entity_type={@selected_entity.entity_type}
+                            phx-value-entity_id={@selected_entity.id}
+                            phx-value-enabled="true"
+                            class={if row.override && row.override.enabled, do: "is-allow", else: ""}
+                          >
+                            Allow
+                          </button>
+                          <button
+                            type="button"
+                            id={"matrix-inherit-#{row.flag.key}"}
+                            phx-click="delete-override"
+                            phx-value-flag_key={row.flag.key}
+                            phx-value-entity_type={@selected_entity.entity_type}
+                            phx-value-entity_id={@selected_entity.id}
+                            class={if is_nil(row.override), do: "is-active", else: ""}
+                          >
+                            Inherit
+                          </button>
+                          <button
+                            type="button"
+                            id={"matrix-deny-#{row.flag.key}"}
+                            phx-click="set-override"
+                            phx-value-flag_key={row.flag.key}
+                            phx-value-entity_type={@selected_entity.entity_type}
+                            phx-value-entity_id={@selected_entity.id}
+                            phx-value-enabled="false"
+                            class={if row.override && not row.override.enabled, do: "is-deny", else: ""}
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      </div>
+                    <% end %>
+                  </div>
+                </div>
+              <% end %>
+            </section>
+          </div>
+        <% end %>
+      </main>
+    </div>
+    """
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  defp reload_all(socket) do
+    flags = Greenlight.list_flags()
+
+    selected_key =
+      cond do
+        Enum.any?(flags, &(&1.key == socket.assigns.selected_key)) -> socket.assigns.selected_key
+        flags != [] -> hd(flags).key
+        true -> nil
+      end
+
+    socket =
+      socket
+      |> assign(:flags, flags)
+      |> assign(:selected_key, selected_key)
+      |> sync_selected_flag_assigns()
+      |> recompute_simulation()
+
+    case socket.assigns.selected_entity do
+      %{entity_type: type, id: id} ->
+        case Greenlight.flags_for_entity(type, id) do
+          {:ok, %{entity: entity, flags: entity_flags}} ->
+            socket
+            |> assign(:selected_entity, entity)
+            |> assign(:entity_flags, entity_flags)
+
+          _ ->
+            socket
+        end
+
+      nil ->
+        socket
+    end
+  end
+
+  defp sync_selected_flag_assigns(socket) do
+    selected_flag = Enum.find(socket.assigns.flags, &(&1.key == socket.assigns.selected_key))
+    assign(socket, :selected_flag, selected_flag)
+  end
+
+  defp recompute_simulation(socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        assign(socket, :sim_result, nil)
+
+      key ->
+        opts =
+          Enum.map(socket.assigns.sim_picks, fn {type, %{id: id}} ->
+            {"#{type}_id", id}
+          end)
+
+        {enabled?, reason} = Greenlight.evaluate(key, opts)
+
+        assign(socket, :sim_result, %{
+          enabled?: enabled?,
+          reason: Greenlight.format_reason(reason)
+        })
+    end
+  end
+
+  defp set_notice(socket, kind, message) do
+    assign(socket, :notice, %{kind: kind, message: message})
+  end
+
+  defp current_actor_label(socket) do
+    case socket.assigns[:current_user] do
+      %{email: email} when is_binary(email) and email != "" -> email
+      %{id: id} -> to_string(id)
+      _ -> nil
+    end
+  end
+
+  defp valid_entity_type?(entities, type) do
+    Enum.any?(entities, &(&1.type == type))
+  end
+
+  defp entity_tab_label([]), do: "By Entity"
+
+  defp entity_tab_label(entities) when length(entities) <= 2 do
+    "By " <> Enum.map_join(entities, " / ", & &1.singular)
+  end
+
+  defp entity_tab_label(_entities), do: "By Entity"
+
+  defp overrides_heading([]), do: "Entity Overrides"
+
+  defp overrides_heading(entities) when length(entities) <= 2 do
+    Enum.map_join(entities, " & ", & &1.title) <> " Overrides"
+  end
+
+  defp overrides_heading(_entities), do: "Entity Overrides"
+
+  defp precedence_label(entities) do
+    prefix =
+      case entities do
+        [] -> "Entity overrides"
+        list -> Enum.map_join(list, " → ", &"#{&1.singular} override")
+      end
+
+    "Precedence: #{prefix} → Global ON → Rules → % Rollout → Default"
+  end
+
+  defp search_placeholder(entities, type) do
+    case Enum.find(entities, &(&1.type == type)) do
+      %{title: title} -> "Search #{String.downcase(title)} or ID..."
+      nil -> "Search..."
+    end
+  end
+
+  defp format_changeset_error(%Ecto.Changeset{} = cs) do
+    cs
+    |> Ecto.Changeset.traverse_errors(fn {msg, opts} ->
+      Regex.replace(~r"%{(\w+)}", msg, fn _, key ->
+        opts |> Keyword.get(String.to_existing_atom(key), key) |> to_string()
+      end)
+    end)
+    |> Enum.map_join("; ", fn {field, errs} -> "#{field} #{Enum.join(errs, ", ")}" end)
+  end
+
+  defp format_changeset_error(other), do: inspect(other)
+
+  defp filtered_flags(flags, ""), do: flags
+
+  defp filtered_flags(flags, query) do
+    q = String.downcase(String.trim(query))
+
+    Enum.filter(flags, fn f ->
+      String.contains?(String.downcase(f.key), q) or
+        String.contains?(String.downcase(f.description || ""), q)
+    end)
+  end
+
+  defp flag_status_badge(flag) do
+    cond do
+      flag.enabled -> {"Global ON", "gl-badge-on"}
+      flag.overrides != [] or flag.rules != [] or flag.rollout_percentage > 0 -> {"Targeted", "gl-badge-warn"}
+      true -> {"OFF", ""}
+    end
+  end
+
+  defp override_for_entity(flag, entity_type, entity_id) do
+    Enum.find(flag.overrides, fn o ->
+      o.entity_type == entity_type and o.entity_id == entity_id
+    end)
+  end
+end
