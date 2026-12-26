@@ -1,31 +1,26 @@
 defmodule Greenlight.Web.MCPPlug do
   @moduledoc """
   Zero-dependency Streamable HTTP MCP (Model Context Protocol, JSON-RPC 2.0)
-  Plug for `Greenlight`.
-
-  Mount via `Greenlight.Web.Router.greenlight_mcp/2`:
-
-      import Greenlight.Web.Router
-
-      scope "/admin" do
-        pipe_through [:require_mcp_auth]
-
-        greenlight_mcp "/flags/mcp",
-          permissions: [:read, :overrides],
-          actor: "mcp"
-      end
+  Plug for `Greenlight`, supporting both static bearer tokens and time-bounded,
+  flag-scoped Agent Leases (`Greenlight.MCPToken`).
 
   ## Permission Tiers
 
     * `:read` (default) — Read-only inspection, evaluation debugging, entity search, and AST audit.
-    * `:overrides` — Per-entity Allow/Deny overrides and segment membership changes.
+    * `:write` — Per-entity Allow/Deny overrides and segment membership changes.
     * `:admin` — Global toggles, creating flags, attaching segments, rules, and rollouts.
 
-  Auth plugs can dynamically override per-request permissions and actor attribution via:
+  Auth plugs can dynamically override per-request permissions, flag scope, and
+  actor attribution via `conn.assigns`:
 
       conn
-      |> Plug.Conn.assign(:greenlight_mcp_permissions, [:read, :overrides])
-      |> Plug.Conn.assign(:greenlight_mcp_actor, "samrat@example.com")
+      |> Plug.Conn.assign(:greenlight_mcp_permissions, [:read, :write])
+      |> Plug.Conn.assign(:greenlight_mcp_allowed_flags, ["new_editor"])
+      |> Plug.Conn.assign(:greenlight_mcp_actor, "mcp:Rollout Agent")
+
+  Callers connected with a permanent `:read`-only MCP connection can also pass a
+  short-lived `"lease_token": "gl_lease_..."` inside any tool call's `arguments`
+  for zero-reconnect, time-bounded elevation.
   """
 
   @behaviour Plug
@@ -41,6 +36,7 @@ defmodule Greenlight.Web.MCPPlug do
   def init(opts) do
     %{
       permissions: opts |> Keyword.get(:permissions, [:read]) |> normalize_permissions(),
+      allowed_flags: opts |> Keyword.get(:allowed_flags, []) |> normalize_flag_list(),
       actor: Keyword.get(opts, :actor, "mcp")
     }
   end
@@ -53,13 +49,19 @@ defmodule Greenlight.Web.MCPPlug do
         _ -> opts.permissions
       end
 
+    allowed_flags =
+      case conn.assigns[:greenlight_mcp_allowed_flags] do
+        list when is_list(list) -> normalize_flag_list(list)
+        _ -> opts.allowed_flags
+      end
+
     actor =
       case conn.assigns[:greenlight_mcp_actor] do
         val when is_binary(val) and val != "" -> val
         _ -> opts.actor
       end
 
-    ctx = %{permissions: permissions, actor: actor}
+    ctx = %{permissions: permissions, allowed_flags: allowed_flags, actor: actor}
 
     case read_json_body(conn) do
       {:ok, %{"jsonrpc" => "2.0", "method" => method} = req, conn} ->
@@ -121,26 +123,35 @@ defmodule Greenlight.Web.MCPPlug do
     send_rpc_result(conn, id, %{tools: tools})
   end
 
-  defp handle_rpc(conn, "tools/call", %{"name" => name} = params, id, ctx) do
-    args = Map.get(params, "arguments") || %{}
+  defp handle_rpc(conn, "tools/call", %{"name" => name} = params, id, base_ctx) do
+    raw_args = Map.get(params, "arguments") || %{}
 
-    case Enum.find(all_tools(), &(&1.name == name)) do
-      nil ->
+    with {:ok, tool} <- find_tool(name),
+         {:ok, ctx, args} <- maybe_apply_lease_token(base_ctx, raw_args),
+         :ok <- check_permission(tool, ctx),
+         :ok <- check_flag_scope(tool, args, ctx) do
+      execute_and_respond(conn, id, tool, args, ctx)
+    else
+      {:error, :unknown_tool} ->
         send_rpc_error(conn, id, -32601, "Unknown tool: #{name}")
 
-      %{tier: tier} = tool ->
-        if tier in ctx.permissions do
-          execute_and_respond(conn, id, tool, args, ctx)
-        else
-          emit_telemetry(name, tier, ctx.actor, :forbidden)
+      {:error, :lease_invalid, reason} ->
+        emit_telemetry(name, :lease, base_ctx.actor, :unauthorized)
+        send_rpc_error(conn, id, -32001, "Invalid lease_token: #{reason}")
 
-          send_rpc_error(
-            conn,
-            id,
-            -32001,
-            "Permission denied: tool #{name} requires :#{tier} permission"
-          )
-        end
+      {:error, :forbidden, tier} ->
+        emit_telemetry(name, tier, base_ctx.actor, :forbidden)
+
+        send_rpc_error(
+          conn,
+          id,
+          -32001,
+          "Permission denied: tool #{name} requires :#{tier} permission"
+        )
+
+      {:error, :out_of_scope, msg} ->
+        emit_telemetry(name, :scope, base_ctx.actor, :forbidden)
+        send_rpc_error(conn, id, -32001, msg)
     end
   end
 
@@ -148,14 +159,66 @@ defmodule Greenlight.Web.MCPPlug do
     send_rpc_error(conn, id, -32602, "Invalid params: missing tool name")
   end
 
-  defp handle_rpc(conn, method, _params, nil, _ctx) do
-    _ = method
+  defp handle_rpc(conn, _method, _params, nil, _ctx) do
     conn |> send_resp(202, "") |> halt()
   end
 
   defp handle_rpc(conn, method, _params, id, _ctx) do
     send_rpc_error(conn, id, -32601, "Method not found: #{method}")
   end
+
+  defp find_tool(name) do
+    case Enum.find(all_tools(), &(&1.name == name)) do
+      nil -> {:error, :unknown_tool}
+      tool -> {:ok, tool}
+    end
+  end
+
+  defp maybe_apply_lease_token(_ctx, %{"lease_token" => raw_token} = args)
+       when is_binary(raw_token) and raw_token != "" do
+    clean_args = Map.delete(args, "lease_token")
+
+    case Greenlight.verify_mcp_token(String.trim(raw_token)) do
+      {:ok, lease} ->
+        elevated_ctx = %{
+          permissions: lease.permissions,
+          allowed_flags: lease.allowed_flags,
+          actor: lease.actor
+        }
+
+        {:ok, elevated_ctx, clean_args}
+
+      {:error, reason} ->
+        {:error, :lease_invalid, reason}
+    end
+  end
+
+  defp maybe_apply_lease_token(ctx, args), do: {:ok, ctx, args}
+
+  defp check_permission(%{tier: tier}, %{permissions: permissions}) do
+    if tier in permissions, do: :ok, else: {:error, :forbidden, tier}
+  end
+
+  defp check_flag_scope(_tool, _args, %{allowed_flags: []}), do: :ok
+
+  defp check_flag_scope(%{name: "create_flag"}, _args, %{allowed_flags: allowed}) do
+    {:error, :out_of_scope,
+     "Scope denied: lease is restricted to existing flags [#{Enum.join(allowed, ", ")}] and cannot create new flags"}
+  end
+
+  defp check_flag_scope(_tool, %{"flag" => flag}, %{allowed_flags: allowed})
+       when is_binary(flag) do
+    normalized = flag |> String.trim() |> String.downcase()
+
+    if normalized in allowed do
+      :ok
+    else
+      {:error, :out_of_scope,
+       "Scope denied: lease is restricted to flags [#{Enum.join(allowed, ", ")}] (requested #{inspect(normalized)})"}
+    end
+  end
+
+  defp check_flag_scope(_tool, _args, _ctx), do: :ok
 
   defp execute_and_respond(conn, id, %{name: name, tier: tier}, args, ctx) do
     case run_tool(name, args, ctx) do
@@ -183,9 +246,12 @@ defmodule Greenlight.Web.MCPPlug do
 
   # --- :read ---
 
-  defp run_tool("list_flags", _args, _ctx) do
+  defp run_tool("list_flags", _args, %{allowed_flags: allowed}) do
     flags =
       Greenlight.list_flags()
+      |> then(fn list ->
+        if allowed == [], do: list, else: Enum.filter(list, &(&1.key in allowed))
+      end)
       |> Enum.map(fn f ->
         %{
           key: f.key,
@@ -264,15 +330,20 @@ defmodule Greenlight.Web.MCPPlug do
     {:ok, %{entity_type: type, results: results}}
   end
 
-  defp run_tool("flags_for_entity", %{"entity_type" => type, "entity_id" => id}, _ctx) do
+  defp run_tool("flags_for_entity", %{"entity_type" => type, "entity_id" => id}, %{
+         allowed_flags: allowed
+       }) do
     case Greenlight.flags_for_entity(type, id) do
       {:ok, %{entity: entity, related_entities: related_entities, flags: rows}} ->
+        scoped_rows =
+          if allowed == [], do: rows, else: Enum.filter(rows, &(&1.flag.key in allowed))
+
         {:ok,
          %{
            entity: entity,
            related_entities: related_entities,
            flags:
-             Enum.map(rows, fn r ->
+             Enum.map(scoped_rows, fn r ->
                %{
                  key: r.flag.key,
                  effective_enabled: r.effective_enabled,
@@ -322,7 +393,7 @@ defmodule Greenlight.Web.MCPPlug do
     {:ok, Map.take(report, [:active, :unregistered, :stale])}
   end
 
-  # --- :overrides ---
+  # --- :write ---
 
   defp run_tool(
          "set_override",
@@ -468,12 +539,18 @@ defmodule Greenlight.Web.MCPPlug do
     entity_types = Greenlight.entities() |> Enum.map(& &1.type)
     entity_hint = if entity_types == [], do: "e.g. user, team", else: Enum.join(entity_types, ", ")
 
+    lease_prop = %{
+      type: "string",
+      description:
+        "Optional time-bounded gl_lease_... token to elevate permissions for this call without reconnecting"
+    }
+
     [
       %{
         name: "list_flags",
         tier: :read,
         description:
-          "List all feature flags with global status, override/segment/rule counts, live evaluation stats, and stale/cleanup health.",
+          "List feature flags (filtered to lease scope if scoped) with status, counts, live eval stats, and health.",
         inputSchema: %{type: "object", properties: %{}, required: []}
       },
       %{
@@ -524,7 +601,7 @@ defmodule Greenlight.Web.MCPPlug do
         name: "flags_for_entity",
         tier: :read,
         description:
-          "Inspect every feature flag's effective status, reason, and direct override for a single entity.",
+          "Inspect every feature flag's effective status, reason, direct override, and related entities (e.g. a user's teams).",
         inputSchema: %{
           type: "object",
           properties: %{
@@ -559,7 +636,7 @@ defmodule Greenlight.Web.MCPPlug do
       },
       %{
         name: "set_override",
-        tier: :overrides,
+        tier: :write,
         description:
           "Set an explicit Allow (true) or Deny (false) override on a flag for a specific entity.",
         inputSchema: %{
@@ -569,49 +646,53 @@ defmodule Greenlight.Web.MCPPlug do
             entity_type: %{type: "string", description: "Entity type (#{entity_hint})"},
             entity_id: %{type: "string"},
             enabled: %{type: "boolean"},
-            note: %{type: "string", description: "Optional audit note"}
+            note: %{type: "string", description: "Optional audit note"},
+            lease_token: lease_prop
           },
           required: ["flag", "entity_type", "entity_id", "enabled"]
         }
       },
       %{
         name: "delete_override",
-        tier: :overrides,
+        tier: :write,
         description: "Remove a per-entity override so the entity falls back to normal flag rules.",
         inputSchema: %{
           type: "object",
           properties: %{
             flag: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"}
+            entity_id: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["flag", "entity_type", "entity_id"]
         }
       },
       %{
         name: "add_segment_member",
-        tier: :overrides,
+        tier: :write,
         description: "Add a specific entity to a reusable segment.",
         inputSchema: %{
           type: "object",
           properties: %{
             segment: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"}
+            entity_id: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["segment", "entity_type", "entity_id"]
         }
       },
       %{
         name: "remove_segment_member",
-        tier: :overrides,
+        tier: :write,
         description: "Remove a specific entity from a reusable segment.",
         inputSchema: %{
           type: "object",
           properties: %{
             segment: %{type: "string"},
             entity_type: %{type: "string"},
-            entity_id: %{type: "string"}
+            entity_id: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["segment", "entity_type", "entity_id"]
         }
@@ -624,7 +705,8 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             key: %{type: "string"},
-            description: %{type: "string"}
+            description: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["key"]
         }
@@ -637,7 +719,8 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            enabled: %{type: "boolean"}
+            enabled: %{type: "boolean"},
+            lease_token: lease_prop
           },
           required: ["flag", "enabled"]
         }
@@ -650,7 +733,8 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            segment: %{type: "string"}
+            segment: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["flag", "segment"]
         }
@@ -663,7 +747,8 @@ defmodule Greenlight.Web.MCPPlug do
           type: "object",
           properties: %{
             flag: %{type: "string"},
-            segment: %{type: "string"}
+            segment: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["flag", "segment"]
         }
@@ -681,7 +766,8 @@ defmodule Greenlight.Web.MCPPlug do
               type: "string",
               enum: ["equals", "not_equals", "ends_with", "starts_with", "contains", "in"]
             },
-            value: %{type: "string"}
+            value: %{type: "string"},
+            lease_token: lease_prop
           },
           required: ["flag", "field", "op", "value"]
         }
@@ -695,7 +781,8 @@ defmodule Greenlight.Web.MCPPlug do
           properties: %{
             flag: %{type: "string"},
             rollout_percentage: %{type: "integer", minimum: 0, maximum: 100},
-            rollout_by: %{type: "string", description: "Entity type for stickiness (#{entity_hint})"}
+            rollout_by: %{type: "string", description: "Entity type for stickiness (#{entity_hint})"},
+            lease_token: lease_prop
           },
           required: ["flag", "rollout_percentage"]
         }
@@ -745,13 +832,22 @@ defmodule Greenlight.Web.MCPPlug do
   defp normalize_permissions(perms) when is_list(perms) do
     perms
     |> Enum.map(fn
-      p when p in [:read, :overrides, :admin] -> p
+      p when p in [:read, :write, :admin] -> p
+      :overrides -> :write
       "read" -> :read
-      "overrides" -> :overrides
+      "write" -> :write
+      "overrides" -> :write
       "admin" -> :admin
       _ -> nil
     end)
     |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp normalize_flag_list(flags) when is_list(flags) do
+    flags
+    |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.downcase()))
+    |> Enum.reject(&(&1 == ""))
     |> Enum.uniq()
   end
 

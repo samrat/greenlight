@@ -18,7 +18,7 @@ defmodule Greenlight do
 
   import Ecto.Query, warn: false
 
-  alias Greenlight.{Cache, Config, Entity, Flag, Override, Segment, Stats}
+  alias Greenlight.{Cache, Config, Entity, Flag, MCPToken, Override, Segment, Stats}
 
   @test_override_dict_key :greenlight_test_overrides
 
@@ -453,6 +453,211 @@ defmodule Greenlight do
         update_segment(seg, %{rules: remaining})
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Scoped, Time-Bounded MCP Agent Leases
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Creates a time-bounded, flag-scoped MCP agent lease token.
+
+  Returns `{:ok, %Greenlight.MCPToken{}, raw_token}` — `raw_token` (`"gl_lease_..."`)
+  is only returned once; only its SHA-256 hash is stored in Postgres.
+
+  ## Attributes
+
+    * `:label` - Human name for the lease (e.g. `"Sentry Rollout Agent"`)
+    * `:permissions` - List from `[:read, :write, :admin]` (default `[:read, :write]`)
+    * `:allowed_flags` - Optional list of flag keys (default `[]` = all flags)
+    * `:ttl_minutes` - Lease duration in minutes (default `60`, max `43_200` = 30 days)
+    * `:expires_at` - Explicit `%DateTime{}` override instead of `:ttl_minutes`
+    * `:created_by` - Optional admin attribution (e.g. email)
+  """
+  def create_mcp_token(attrs) when is_map(attrs) do
+    raw_token = "gl_lease_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+    token_prefix = String.slice(raw_token, 0, 14)
+    token_hash = hash_mcp_token(raw_token)
+
+    expires_at =
+      case Map.get(attrs, :expires_at) || Map.get(attrs, "expires_at") do
+        %DateTime{} = dt ->
+          DateTime.truncate(dt, :second)
+
+        _ ->
+          ttl =
+            (Map.get(attrs, :ttl_minutes) || Map.get(attrs, "ttl_minutes") || 60)
+            |> parse_ttl_minutes()
+
+          DateTime.utc_now() |> DateTime.add(ttl * 60, :second) |> DateTime.truncate(:second)
+      end
+
+    token_attrs = %{
+      label: Map.get(attrs, :label) || Map.get(attrs, "label") || "Agent Lease",
+      token_prefix: token_prefix,
+      token_hash: token_hash,
+      permissions:
+        Map.get(attrs, :permissions) || Map.get(attrs, "permissions") || ["read", "write"],
+      allowed_flags: Map.get(attrs, :allowed_flags) || Map.get(attrs, "allowed_flags") || [],
+      expires_at: expires_at,
+      created_by: Map.get(attrs, :created_by) || Map.get(attrs, "created_by")
+    }
+
+    %MCPToken{}
+    |> MCPToken.changeset(token_attrs)
+    |> Config.repo().insert()
+    |> case do
+      {:ok, record} ->
+        broadcast_change(:mcp_tokens)
+        {:ok, record, raw_token}
+
+      {:error, cs} ->
+        {:error, cs}
+    end
+  end
+
+  @doc """
+  Verifies a raw `"gl_lease_..."` token, checking revocation and expiration.
+  Updates `last_used_at` (throttled to 30s) and returns `{:ok, lease_info}`.
+  """
+  def verify_mcp_token("gl_lease_" <> _ = raw_token) do
+    hash = hash_mcp_token(raw_token)
+    repo = Config.repo()
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    case repo.get_by(MCPToken, token_hash: hash) do
+      nil ->
+        {:error, :invalid}
+
+      %MCPToken{revoked_at: revoked_at} when not is_nil(revoked_at) ->
+        {:error, :revoked}
+
+      %MCPToken{expires_at: expires_at} = token ->
+        if DateTime.compare(now, expires_at) == :lt do
+          maybe_touch_mcp_token(repo, token, now)
+
+          perms =
+            Enum.map(token.permissions || ["read"], fn
+              "write" -> :write
+              "overrides" -> :write
+              "admin" -> :admin
+              _ -> :read
+            end)
+            |> Enum.uniq()
+
+          actor =
+            case token.created_by do
+              by when is_binary(by) and by != "" -> "mcp:#{token.label} (#{by})"
+              _ -> "mcp:#{token.label}"
+            end
+
+          {:ok,
+           %{
+             id: token.id,
+             label: token.label,
+             permissions: perms,
+             allowed_flags: token.allowed_flags || [],
+             actor: actor,
+             expires_at: token.expires_at
+           }}
+        else
+          {:error, :expired}
+        end
+    end
+  end
+
+  def verify_mcp_token(_), do: {:error, :invalid}
+
+  def list_mcp_tokens do
+    now = DateTime.utc_now()
+
+    from(t in MCPToken, order_by: [desc: t.inserted_at], limit: 50)
+    |> Config.repo().all()
+    |> Enum.map(fn t ->
+      %{
+        id: t.id,
+        label: t.label,
+        token_prefix: t.token_prefix,
+        permissions: t.permissions || ["read"],
+        allowed_flags: t.allowed_flags || [],
+        expires_at: t.expires_at,
+        revoked_at: t.revoked_at,
+        last_used_at: t.last_used_at,
+        created_by: t.created_by,
+        inserted_at: t.inserted_at,
+        status: MCPToken.status(t, now)
+      }
+    end)
+  end
+
+  def revoke_mcp_token(id) when is_binary(id) do
+    repo = Config.repo()
+
+    case repo.get(MCPToken, id) do
+      nil ->
+        {:error, :not_found}
+
+      %MCPToken{} = token ->
+        now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+        token
+        |> MCPToken.changeset(%{revoked_at: now})
+        |> repo.update()
+        |> case do
+          {:ok, updated} ->
+            broadcast_change(:mcp_tokens)
+            {:ok, updated}
+
+          {:error, cs} ->
+            {:error, cs}
+        end
+    end
+  end
+
+  def delete_mcp_token(id) when is_binary(id) do
+    repo = Config.repo()
+
+    case repo.get(MCPToken, id) do
+      nil ->
+        {:error, :not_found}
+
+      %MCPToken{} = token ->
+        case repo.delete(token) do
+          {:ok, deleted} ->
+            broadcast_change(:mcp_tokens)
+            {:ok, deleted}
+
+          {:error, cs} ->
+            {:error, cs}
+        end
+    end
+  end
+
+  defp hash_mcp_token(raw_token) do
+    :crypto.hash(:sha256, raw_token) |> Base.encode16(case: :lower)
+  end
+
+  defp maybe_touch_mcp_token(repo, %MCPToken{id: id, last_used_at: last_used_at}, now) do
+    should_touch? =
+      is_nil(last_used_at) or DateTime.diff(now, last_used_at, :second) >= 30
+
+    if should_touch? do
+      from(t in MCPToken, where: t.id == ^id)
+      |> repo.update_all(set: [last_used_at: now])
+    end
+
+    :ok
+  end
+
+  defp parse_ttl_minutes(n) when is_integer(n), do: max(1, min(43_200, n))
+
+  defp parse_ttl_minutes(s) when is_binary(s) do
+    case Integer.parse(String.trim(s)) do
+      {n, _} -> max(1, min(43_200, n))
+      :error -> 60
+    end
+  end
+
+  defp parse_ttl_minutes(_), do: 60
 
   # ---------------------------------------------------------------------------
   # Dashboard Queries

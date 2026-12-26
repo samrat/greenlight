@@ -61,11 +61,6 @@ defmodule Greenlight.Web.DashboardLive do
         [] -> nil
       end
 
-    initial_override_results =
-      if default_entity_type,
-        do: Greenlight.search_entities(default_entity_type, "", 8),
-        else: []
-
     initial_lookup_results =
       if default_entity_type,
         do: Greenlight.search_entities(default_entity_type, "", 10),
@@ -82,6 +77,8 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:base_path, nil)
       |> assign(:entities, entities)
       |> assign(:view_mode, "flags")
+      |> assign(:flag_subtab, "targeting")
+      |> assign(:editing_description, false)
       |> assign(:flags, flags)
       |> assign(:segments, segments)
       |> assign(:flag_filter, "")
@@ -99,15 +96,15 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:new_segment_name, "")
       |> assign(:new_segment_description, "")
       |> assign(:new_segment_error, nil)
-      # Override entity search
+      # Override entity search (results shown only when typing)
       |> assign(:override_entity_type, default_entity_type)
       |> assign(:override_search, "")
       |> assign(:override_note, "")
-      |> assign(:override_results, initial_override_results)
-      # Segment member search
+      |> assign(:override_results, [])
+      # Segment member search (results shown only when typing)
       |> assign(:seg_entity_type, default_entity_type)
       |> assign(:seg_search, "")
-      |> assign(:seg_results, initial_override_results)
+      |> assign(:seg_results, [])
       # Rule builder (flags)
       |> assign(:rule_field_options, rule_field_options)
       |> assign(:rule_op_options, @rule_op_options)
@@ -137,6 +134,15 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:palette_query, "")
       |> assign(:palette_results, [])
       |> assign(:palette_index, 0)
+      # MCP Agent Leases modal
+      |> assign(:mcp_modal_open, false)
+      |> assign(:mcp_tokens, [])
+      |> assign(:mcp_minted_token, nil)
+      |> assign(:mcp_form_label, "")
+      |> assign(:mcp_form_scope, "all")
+      |> assign(:mcp_form_access, "write")
+      |> assign(:mcp_form_ttl, "60")
+      |> assign(:mcp_form_error, nil)
       |> sync_selected_assigns()
       |> recompute_simulation()
 
@@ -177,8 +183,16 @@ defmodule Greenlight.Web.DashboardLive do
           socket.assigns.selected_key
       end
 
+    subtab =
+      case Map.get(params, "section") do
+        sec when sec in ~w(targeting rules test) -> sec
+        _ -> "targeting"
+      end
+
     socket
     |> assign(:selected_key, flag_key)
+    |> assign(:flag_subtab, subtab)
+    |> assign(:editing_description, false)
     |> assign(:rule_error, nil)
     |> sync_selected_assigns()
     |> recompute_simulation()
@@ -197,7 +211,7 @@ defmodule Greenlight.Web.DashboardLive do
       end
 
     seg_results =
-      if is_binary(socket.assigns.seg_entity_type),
+      if is_binary(socket.assigns.seg_entity_type) and String.trim(socket.assigns.seg_search) != "",
         do: Greenlight.search_entities(socket.assigns.seg_entity_type, socket.assigns.seg_search, 8),
         else: []
 
@@ -286,6 +300,76 @@ defmodule Greenlight.Web.DashboardLive do
     {:noreply, assign(socket, :palette_open, false)}
   end
 
+  # ---------------------------------------------------------------------------
+  # MCP Agent Leases Modal
+  # ---------------------------------------------------------------------------
+
+  def handle_event("open-mcp-modal", _params, socket) do
+    default_scope = socket.assigns.selected_key || "all"
+
+    {:noreply,
+     socket
+     |> assign(:mcp_modal_open, true)
+     |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+     |> assign(:mcp_minted_token, nil)
+     |> assign(:mcp_form_scope, default_scope)
+     |> assign(:mcp_form_error, nil)}
+  end
+
+  def handle_event("close-mcp-modal", _params, socket) do
+    {:noreply, socket |> assign(:mcp_modal_open, false) |> assign(:mcp_minted_token, nil)}
+  end
+
+  def handle_event("mint-mcp-token", params, socket) do
+    label = String.trim(Map.get(params, "label", ""))
+    scope = Map.get(params, "scope", "all")
+    access = Map.get(params, "access", "write")
+    ttl = Map.get(params, "ttl_minutes", "60")
+
+    perms =
+      case access do
+        "read" -> ["read"]
+        "admin" -> ["read", "write", "admin"]
+        _ -> ["read", "write"]
+      end
+
+    allowed_flags = if scope in ["", "all"], do: [], else: [scope]
+
+    attrs = %{
+      label: if(label == "", do: "Agent Lease", else: label),
+      permissions: perms,
+      allowed_flags: allowed_flags,
+      ttl_minutes: ttl,
+      created_by: current_actor_label(socket)
+    }
+
+    case Greenlight.create_mcp_token(attrs) do
+      {:ok, record, raw_token} ->
+        {:noreply,
+         socket
+         |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+         |> assign(:mcp_minted_token, %{raw: raw_token, record: record})
+         |> assign(:mcp_form_label, "")
+         |> assign(:mcp_form_error, nil)}
+
+      {:error, cs} ->
+        {:noreply, assign(socket, :mcp_form_error, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event("revoke-mcp-token", %{"id" => id}, socket) do
+    case Greenlight.revoke_mcp_token(id) do
+      {:ok, _} ->
+        {:noreply,
+         socket
+         |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+         |> set_notice(:success, "Revoked MCP agent lease")}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not revoke lease.")}
+    end
+  end
+
   def handle_event("palette-search", %{"q" => q}, socket) do
     query = q || ""
     results = build_palette_results(socket, query)
@@ -334,35 +418,6 @@ defmodule Greenlight.Web.DashboardLive do
     navigate_palette_item(socket, %{kind: :entity, entity_type: type, id: id})
   end
 
-  def handle_event(
-        "palette-quick-override",
-        %{"type" => type, "id" => id, "enabled" => enabled_str},
-        socket
-      ) do
-    case socket.assigns.selected_key do
-      nil ->
-        {:noreply, socket}
-
-      key ->
-        enabled = enabled_str == "true"
-        actor = current_actor_label(socket)
-
-        case Greenlight.set_override(key, type, id, enabled, updated_by: actor) do
-          {:ok, _} ->
-            action = if enabled, do: "Allowed", else: "Denied"
-
-            {:noreply,
-             socket
-             |> assign(:palette_open, false)
-             |> reload_all()
-             |> set_notice(:success, "#{action} :#{key} for #{type}")}
-
-          {:error, cs} ->
-            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
-        end
-    end
-  end
-
   def handle_event("switch-view", %{"mode" => mode}, socket)
       when mode in ~w(flags segments entity) do
     params =
@@ -391,6 +446,19 @@ defmodule Greenlight.Web.DashboardLive do
 
   def handle_event("select-flag", %{"key" => key}, socket) do
     {:noreply, push_dashboard_patch(socket, %{"tab" => "flags", "flag" => key})}
+  end
+
+  def handle_event("switch-flag-subtab", %{"section" => section}, socket)
+      when section in ~w(targeting rules test) do
+    params =
+      %{"tab" => "flags", "section" => section}
+      |> maybe_put("flag", socket.assigns.selected_key)
+
+    {:noreply, push_dashboard_patch(socket, params)}
+  end
+
+  def handle_event("toggle-edit-description", _params, socket) do
+    {:noreply, assign(socket, :editing_description, not socket.assigns.editing_description)}
   end
 
   def handle_event("reset-flag-stats", %{"key" => key}, socket) do
@@ -455,6 +523,7 @@ defmodule Greenlight.Web.DashboardLive do
           {:ok, _} ->
             {:noreply,
              socket
+             |> assign(:editing_description, false)
              |> reload_all()
              |> set_notice(:success, "Updated description for :#{key}")}
 
@@ -599,7 +668,11 @@ defmodule Greenlight.Web.DashboardLive do
 
   def handle_event("set-seg-entity-type", %{"type" => type}, socket) do
     if valid_entity_type?(socket.assigns.entities, type) do
-      results = Greenlight.search_entities(type, socket.assigns.seg_search, 8)
+      results =
+        if String.trim(socket.assigns.seg_search) != "",
+          do: Greenlight.search_entities(type, socket.assigns.seg_search, 8),
+          else: []
+
       {:noreply, socket |> assign(:seg_entity_type, type) |> assign(:seg_results, results)}
     else
       {:noreply, socket}
@@ -607,12 +680,14 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("search-seg-entities", %{"q" => q}, socket) do
+    query = q || ""
+
     results =
-      if is_binary(socket.assigns.seg_entity_type),
-        do: Greenlight.search_entities(socket.assigns.seg_entity_type, q, 8),
+      if is_binary(socket.assigns.seg_entity_type) and String.trim(query) != "",
+        do: Greenlight.search_entities(socket.assigns.seg_entity_type, query, 8),
         else: []
 
-    {:noreply, socket |> assign(:seg_search, q || "") |> assign(:seg_results, results)}
+    {:noreply, socket |> assign(:seg_search, query) |> assign(:seg_results, results)}
   end
 
   def handle_event("add-segment-member", %{"entity_type" => type, "entity_id" => id}, socket) do
@@ -705,7 +780,10 @@ defmodule Greenlight.Web.DashboardLive do
 
   def handle_event("set-override-entity-type", %{"type" => type}, socket) do
     if valid_entity_type?(socket.assigns.entities, type) do
-      results = Greenlight.search_entities(type, socket.assigns.override_search, 8)
+      results =
+        if String.trim(socket.assigns.override_search) != "",
+          do: Greenlight.search_entities(type, socket.assigns.override_search, 8),
+          else: []
 
       {:noreply,
        socket
@@ -721,7 +799,7 @@ defmodule Greenlight.Web.DashboardLive do
     note = Map.get(params, "note", socket.assigns.override_note)
 
     results =
-      if is_binary(socket.assigns.override_entity_type),
+      if is_binary(socket.assigns.override_entity_type) and String.trim(q) != "",
         do: Greenlight.search_entities(socket.assigns.override_entity_type, q, 8),
         else: []
 
@@ -748,6 +826,8 @@ defmodule Greenlight.Web.DashboardLive do
 
         {:noreply,
          socket
+         |> assign(:override_search, "")
+         |> assign(:override_results, [])
          |> assign(:override_note, "")
          |> reload_all()
          |> set_notice(:success, "#{action} :#{key} for #{type}")}
@@ -1125,6 +1205,27 @@ defmodule Greenlight.Web.DashboardLive do
         }
         #gl-root .gl-sim-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
         #gl-root .gl-sim-off { background: var(--gl-subtle); color: var(--gl-muted); }
+        #gl-root .gl-subtabs {
+          display: flex; align-items: center; gap: 4px; margin-bottom: 14px;
+          border-bottom: 1px solid var(--gl-border); padding-bottom: 8px;
+        }
+        #gl-root .gl-subtab {
+          border: none; background: transparent; color: var(--gl-muted);
+          padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+          cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+        }
+        #gl-root .gl-subtab:hover { background: var(--gl-subtle); color: var(--gl-text); }
+        #gl-root .gl-subtab.is-active { background: var(--gl-card); color: var(--gl-text); box-shadow: var(--gl-shadow); border: 1px solid var(--gl-border); }
+        #gl-root .gl-link-btn {
+          border: none; background: transparent; color: var(--gl-muted);
+          font-size: 11.5px; cursor: pointer; padding: 0; text-decoration: underline;
+        }
+        #gl-root .gl-link-btn:hover { color: var(--gl-text); }
+        #gl-root .gl-stats-inline {
+          margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gl-border);
+          display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+          font-size: 12px; color: var(--gl-muted);
+        }
         #gl-root .gl-bar {
           height: 5px; border-radius: 9999px; background: var(--gl-subtle); overflow: hidden; margin-top: 4px;
         }
@@ -1255,6 +1356,16 @@ defmodule Greenlight.Web.DashboardLive do
             >
               <span class="gl-muted">Search</span>
               <kbd class="gl-kbd">/</kbd>
+            </button>
+
+            <button
+              type="button"
+              id="open-mcp-btn"
+              phx-click="open-mcp-modal"
+              class="gl-btn"
+              title="Mint time-bounded, flag-scoped MCP agent leases"
+            >
+              MCP Leases
             </button>
 
             <div id="flags-view-switcher" class="gl-seg">
@@ -1499,23 +1610,49 @@ defmodule Greenlight.Web.DashboardLive do
                 </div>
               <% else %>
                 <div id="flag-detail-panel">
-                  <%!-- 1. Header, Global Switch & Live Eval Telemetry Strip --%>
-                  <div class="gl-card">
+                  <%!-- 1. Compact Header + Inline Click-to-Edit Description + Quiet Telemetry Line --%>
+                  <div class="gl-card" style="margin-bottom: 12px;">
                     <div class="gl-row-start">
-                      <div>
+                      <div style="min-width: 0; flex: 1;">
                         <div class="gl-flex">
                           <h2 class="gl-mono" style="margin: 0; font-size: 16px;">:<%= @selected_flag.key %></h2>
                           <span class={"gl-badge #{if @selected_flag.registered?, do: "gl-badge-info", else: ""}"}>
                             <%= if @selected_flag.registered?, do: "Registered", else: "Custom" %>
                           </span>
-                          <% {health_label, health_class} = health_badge(@selected_flag.health) %>
-                          <span id="flag-health-badge" class={"gl-badge #{health_class}"}>
-                            <%= health_label %>
-                          </span>
                         </div>
-                        <div class="gl-muted" style="margin-top: 4px;">
-                          <%= precedence_label(@entities) %>
-                        </div>
+
+                        <%= if @editing_description do %>
+                          <form
+                            phx-submit="save-description"
+                            class="gl-form-grid"
+                            style="grid-template-columns: 1fr auto auto; margin-top: 8px;"
+                          >
+                            <input
+                              type="text"
+                              name="description"
+                              value={@selected_flag.description}
+                              placeholder="What does this flag control?"
+                              class="gl-input"
+                            />
+                            <button type="submit" class="gl-btn gl-btn-primary gl-btn-sm">Save</button>
+                            <button type="button" phx-click="toggle-edit-description" class="gl-btn gl-btn-sm">
+                              Cancel
+                            </button>
+                          </form>
+                        <% else %>
+                          <div class="gl-flex" style="margin-top: 4px;">
+                            <%= if @selected_flag.description != "" do %>
+                              <span class="gl-muted"><%= @selected_flag.description %></span>
+                            <% end %>
+                            <button
+                              type="button"
+                              phx-click="toggle-edit-description"
+                              class="gl-link-btn"
+                            >
+                              <%= if @selected_flag.description != "", do: "Edit", else: "+ Add description" %>
+                            </button>
+                          </div>
+                        <% end %>
                       </div>
 
                       <div class="gl-flex">
@@ -1544,422 +1681,428 @@ defmodule Greenlight.Web.DashboardLive do
                       </div>
                     </div>
 
-                    <form
-                      phx-submit="save-description"
-                      class="gl-form-grid"
-                      style="grid-template-columns: 1fr auto; margin-top: 14px;"
-                    >
-                      <input
-                        type="text"
-                        name="description"
-                        value={@selected_flag.description}
-                        placeholder="Add a description for what this flag controls..."
-                        class="gl-input"
-                      />
-                      <button type="submit" class="gl-btn">Save Note</button>
-                    </form>
+                    <%!-- Quiet Single-Line Telemetry Strip --%>
+                    <div id="flag-stats-strip" class="gl-stats-inline">
+                      <div class="gl-flex">
+                        <% {health_label, health_class} = health_badge(@selected_flag.health) %>
+                        <span id="flag-health-badge" class={"gl-badge #{health_class}"}>
+                          <%= health_label %>
+                        </span>
+                        <span class="gl-mono"><%= @selected_flag.stats.total %> evals</span>
+                        <%= if @selected_flag.stats.total > 0 do %>
+                          <span>·</span>
+                          <span class="gl-mono"><%= @selected_flag.stats.true_pct %>% true</span>
+                          <span>·</span>
+                          <span>last <%= format_relative_time(@selected_flag.stats.last_evaluated_at) %></span>
+                        <% end %>
+                      </div>
 
-                    <%!-- Live Telemetry Strip --%>
-                    <div id="flag-stats-strip" class="gl-stats-strip">
-                      <div>
-                        <div class="gl-muted" style="font-size: 11px;">Evaluations</div>
-                        <strong class="gl-mono" style="font-size: 15px;">
-                          <%= @selected_flag.stats.total %>
-                        </strong>
-                      </div>
-                      <div>
-                        <div class="gl-row" style="font-size: 11px;">
-                          <span class="gl-muted">True Rate</span>
-                          <span class="gl-mono"><%= @selected_flag.stats.true_pct %>%</span>
-                        </div>
-                        <div class="gl-bar">
-                          <div class="gl-bar-fill" style={"width: #{@selected_flag.stats.true_pct}%;"}></div>
-                        </div>
-                      </div>
-                      <div>
-                        <div class="gl-muted" style="font-size: 11px;">Last Evaluated</div>
-                        <strong style="font-size: 12.5px;">
-                          <%= format_relative_time(@selected_flag.stats.last_evaluated_at) %>
-                        </strong>
-                      </div>
-                      <div>
-                        <button
-                          type="button"
-                          id="reset-stats-btn"
-                          phx-click="reset-flag-stats"
-                          phx-value-key={@selected_flag.key}
-                          class="gl-btn gl-btn-sm"
-                        >
-                          Reset
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        id="reset-stats-btn"
+                        phx-click="reset-flag-stats"
+                        phx-value-key={@selected_flag.key}
+                        class="gl-link-btn"
+                      >
+                        Reset stats
+                      </button>
                     </div>
                   </div>
 
-                  <%!-- 2. Entity Overrides --%>
-                  <div id="overrides-card" class="gl-card">
-                    <div class="gl-row" style="margin-bottom: 12px;">
-                      <div>
+                  <%!-- Sub-Tabs: Targeting | Rules & Rollout | Test --%>
+                  <nav id="flag-detail-subtabs" class="gl-subtabs">
+                    <button
+                      type="button"
+                      id="flag-subtab-targeting"
+                      phx-click="switch-flag-subtab"
+                      phx-value-section="targeting"
+                      class={"gl-subtab #{if @flag_subtab == "targeting", do: "is-active", else: ""}"}
+                    >
+                      <span>Targeting</span>
+                      <% targeting_count = length(@selected_flag.overrides) + length(@selected_flag.segment_keys) %>
+                      <%= if targeting_count > 0 do %>
+                        <span class="gl-badge"><%= targeting_count %></span>
+                      <% end %>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="flag-subtab-rules"
+                      phx-click="switch-flag-subtab"
+                      phx-value-section="rules"
+                      class={"gl-subtab #{if @flag_subtab == "rules", do: "is-active", else: ""}"}
+                    >
+                      <span>Rules &amp; Rollout</span>
+                      <%= if @selected_flag.rules != [] do %>
+                        <span class="gl-badge"><%= length(@selected_flag.rules) %></span>
+                      <% end %>
+                      <%= if @selected_flag.rollout_percentage > 0 do %>
+                        <span class="gl-badge gl-badge-warn"><%= @selected_flag.rollout_percentage %>%</span>
+                      <% end %>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="flag-subtab-test"
+                      phx-click="switch-flag-subtab"
+                      phx-value-section="test"
+                      class={"gl-subtab #{if @flag_subtab == "test", do: "is-active", else: ""}"}
+                    >
+                      <span>Test</span>
+                    </button>
+                  </nav>
+
+                  <%!-- ==================== SUB-TAB 1: TARGETING ==================== --%>
+                  <%= if @flag_subtab == "targeting" do %>
+                    <%!-- Entity Overrides --%>
+                    <div id="overrides-card" class="gl-card">
+                      <div class="gl-row" style="margin-bottom: 12px;">
                         <h3 class="gl-card-title"><%= overrides_heading(@entities) %></h3>
-                        <div class="gl-muted">
-                          Allow or Deny this flag for specific targets. Overrides always win over global, segments &amp; rules.
-                        </div>
+
+                        <%= if @entities != [] do %>
+                          <div class="gl-seg">
+                            <%= for entity <- @entities do %>
+                              <button
+                                type="button"
+                                id={"override-type-#{entity.type}"}
+                                phx-click="set-override-entity-type"
+                                phx-value-type={entity.type}
+                                class={if @override_entity_type == entity.type, do: "is-active", else: ""}
+                              >
+                                <%= entity.title %>
+                              </button>
+                            <% end %>
+                          </div>
+                        <% end %>
                       </div>
 
                       <%= if @entities != [] do %>
-                        <div class="gl-seg">
-                          <%= for entity <- @entities do %>
-                            <button
-                              type="button"
-                              id={"override-type-#{entity.type}"}
-                              phx-click="set-override-entity-type"
-                              phx-value-type={entity.type}
-                              class={if @override_entity_type == entity.type, do: "is-active", else: ""}
-                            >
-                              <%= entity.title %>
-                            </button>
+                        <form
+                          id="override-search-form"
+                          phx-change="search-override-entities"
+                          phx-submit="search-override-entities"
+                          class="gl-form-grid"
+                          style="grid-template-columns: 3fr 2fr; margin-bottom: 10px;"
+                        >
+                          <input
+                            type="text"
+                            id="override-search-input"
+                            name="q"
+                            value={@override_search}
+                            phx-debounce="150"
+                            placeholder={search_placeholder(@entities, @override_entity_type)}
+                            class="gl-input"
+                          />
+                          <input
+                            type="text"
+                            name="note"
+                            value={@override_note}
+                            phx-debounce="150"
+                            placeholder="Optional note (e.g. Beta partner)"
+                            class="gl-input"
+                          />
+                        </form>
+
+                        <%= if String.trim(@override_search) != "" do %>
+                          <div id="override-search-results" class="gl-list" style="margin-bottom: 12px;">
+                            <%= for entity <- @override_results do %>
+                              <% existing = override_for_entity(@selected_flag, entity.entity_type, entity.id) %>
+                              <div id={"override-pick-#{entity.entity_type}-#{entity.id}"} class="gl-list-row">
+                                <div class="gl-flex">
+                                  <strong><%= entity.label %></strong>
+                                  <%= for badge <- entity.badges do %>
+                                    <span class="gl-badge"><%= badge %></span>
+                                  <% end %>
+                                  <%= if existing do %>
+                                    <span class={"gl-badge #{if existing.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
+                                      <%= if existing.enabled, do: "Allowed", else: "Denied" %>
+                                    </span>
+                                  <% end %>
+                                </div>
+
+                                <div class="gl-flex">
+                                  <button
+                                    type="button"
+                                    id={"allow-#{entity.entity_type}-#{entity.id}"}
+                                    phx-click="set-override"
+                                    phx-value-entity_type={entity.entity_type}
+                                    phx-value-entity_id={entity.id}
+                                    phx-value-enabled="true"
+                                    class="gl-btn gl-btn-sm gl-btn-allow"
+                                  >
+                                    Allow
+                                  </button>
+                                  <button
+                                    type="button"
+                                    id={"deny-#{entity.entity_type}-#{entity.id}"}
+                                    phx-click="set-override"
+                                    phx-value-entity_type={entity.entity_type}
+                                    phx-value-entity_id={entity.id}
+                                    phx-value-enabled="false"
+                                    class="gl-btn gl-btn-sm gl-btn-deny"
+                                  >
+                                    Deny
+                                  </button>
+                                </div>
+                              </div>
+                            <% end %>
+
+                            <%= if @override_results == [] do %>
+                              <div style="padding: 12px; text-align: center;" class="gl-muted">
+                                No matching records for "<%= @override_search %>".
+                              </div>
+                            <% end %>
+                          </div>
+                        <% end %>
+                      <% else %>
+                        <form
+                          id="raw-override-form"
+                          phx-submit="set-override"
+                          class="gl-form-grid"
+                          style="grid-template-columns: 1fr 2fr auto auto; margin-bottom: 12px;"
+                        >
+                          <input type="text" name="entity_type" placeholder="type (e.g. user)" required class="gl-input gl-mono" />
+                          <input type="text" name="entity_id" placeholder="entity ID" required class="gl-input gl-mono" />
+                          <select name="enabled" class="gl-select">
+                            <option value="true">Allow</option>
+                            <option value="false">Deny</option>
+                          </select>
+                          <button type="submit" class="gl-btn gl-btn-primary">Set</button>
+                        </form>
+                      <% end %>
+
+                      <%= if @selected_flag.overrides == [] do %>
+                        <div class="gl-muted" style="font-size: 12px;">
+                          No overrides yet — type above to allow or deny specific targets.
+                        </div>
+                      <% else %>
+                        <div id="active-overrides-list" class="gl-list">
+                          <%= for o <- @selected_flag.overrides do %>
+                            <div id={"active-override-#{o.entity_type}-#{o.entity_id}"} class="gl-list-row">
+                              <div>
+                                <div class="gl-flex">
+                                  <span class={"gl-badge #{if o.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
+                                    <%= if o.enabled, do: "ALLOW", else: "DENY" %>
+                                  </span>
+                                  <strong><%= o.entity.label %></strong>
+                                  <span class="gl-badge"><%= o.entity_type %></span>
+                                </div>
+                                <%= if o.note || o.updated_by do %>
+                                  <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
+                                    <%= if o.note, do: o.note %>
+                                    <%= if o.note && o.updated_by, do: " · " %>
+                                    <%= if o.updated_by, do: "by #{o.updated_by}" %>
+                                  </div>
+                                <% end %>
+                              </div>
+
+                              <div class="gl-flex">
+                                <button
+                                  type="button"
+                                  phx-click="set-override"
+                                  phx-value-entity_type={o.entity_type}
+                                  phx-value-entity_id={o.entity_id}
+                                  phx-value-enabled={if o.enabled, do: "false", else: "true"}
+                                  class="gl-btn gl-btn-sm"
+                                >
+                                  Switch to <%= if o.enabled, do: "Deny", else: "Allow" %>
+                                </button>
+                                <button
+                                  type="button"
+                                  id={"remove-override-#{o.entity_type}-#{o.entity_id}"}
+                                  phx-click="delete-override"
+                                  phx-value-entity_type={o.entity_type}
+                                  phx-value-entity_id={o.entity_id}
+                                  class="gl-btn gl-btn-sm gl-btn-deny"
+                                  title="Remove override"
+                                >
+                                  &times;
+                                </button>
+                              </div>
+                            </div>
                           <% end %>
                         </div>
                       <% end %>
                     </div>
 
-                    <%= if @entities != [] do %>
-                      <form
-                        id="override-search-form"
-                        phx-change="search-override-entities"
-                        phx-submit="search-override-entities"
-                        class="gl-form-grid"
-                        style="grid-template-columns: 3fr 2fr; margin-bottom: 10px;"
-                      >
-                        <input
-                          type="text"
-                          id="override-search-input"
-                          name="q"
-                          value={@override_search}
-                          phx-debounce="150"
-                          placeholder={search_placeholder(@entities, @override_entity_type)}
-                          class="gl-input"
-                        />
-                        <input
-                          type="text"
-                          name="note"
-                          value={@override_note}
-                          phx-debounce="150"
-                          placeholder="Optional note (e.g. Beta partner)"
-                          class="gl-input"
-                        />
-                      </form>
+                    <%!-- Compact Segments Row --%>
+                    <div id="flag-segments-card" class="gl-card" style="padding: 14px 18px;">
+                      <div class="gl-row">
+                        <div class="gl-flex">
+                          <h3 class="gl-card-title" style="margin: 0;">Segments</h3>
 
-                      <div id="override-search-results" class="gl-list">
-                        <%= for entity <- @override_results do %>
-                          <% existing = override_for_entity(@selected_flag, entity.entity_type, entity.id) %>
-                          <div id={"override-pick-#{entity.entity_type}-#{entity.id}"} class="gl-list-row">
-                            <div class="gl-flex">
-                              <strong><%= entity.label %></strong>
-                              <%= for badge <- entity.badges do %>
-                                <span class="gl-badge"><%= badge %></span>
-                              <% end %>
-                              <%= if existing do %>
-                                <span class={"gl-badge #{if existing.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
-                                  <%= if existing.enabled, do: "Allowed", else: "Denied" %>
+                          <%= if @selected_flag.segment_keys != [] do %>
+                            <div id="attached-segments-list" class="gl-flex">
+                              <%= for seg_key <- @selected_flag.segment_keys do %>
+                                <span
+                                  id={"attached-segment-#{seg_key}"}
+                                  class="gl-badge gl-badge-purple gl-mono"
+                                  style="padding: 4px 10px; font-size: 11.5px;"
+                                >
+                                  @<%= seg_key %>
+                                  <button
+                                    type="button"
+                                    id={"detach-segment-#{seg_key}"}
+                                    phx-click="detach-segment"
+                                    phx-value-segment_key={seg_key}
+                                    style="border:none;background:transparent;color:inherit;cursor:pointer;font-weight:700;margin-left:4px;padding:0;"
+                                    title="Detach segment"
+                                  >
+                                    &times;
+                                  </button>
                                 </span>
                               <% end %>
                             </div>
+                          <% end %>
 
-                            <div class="gl-flex">
-                              <button
-                                type="button"
-                                id={"allow-#{entity.entity_type}-#{entity.id}"}
-                                phx-click="set-override"
-                                phx-value-entity_type={entity.entity_type}
-                                phx-value-entity_id={entity.id}
-                                phx-value-enabled="true"
-                                class="gl-btn gl-btn-sm gl-btn-allow"
-                              >
-                                Allow
-                              </button>
-                              <button
-                                type="button"
-                                id={"deny-#{entity.entity_type}-#{entity.id}"}
-                                phx-click="set-override"
-                                phx-value-entity_type={entity.entity_type}
-                                phx-value-entity_id={entity.id}
-                                phx-value-enabled="false"
-                                class="gl-btn gl-btn-sm gl-btn-deny"
-                              >
-                                Deny
-                              </button>
-                            </div>
-                          </div>
-                        <% end %>
+                          <% available_segments = Enum.reject(@segments, &(&1.key in @selected_flag.segment_keys)) %>
+                          <%= for seg <- available_segments do %>
+                            <button
+                              type="button"
+                              id={"attach-segment-#{seg.key}"}
+                              phx-click="attach-segment"
+                              phx-value-segment_key={seg.key}
+                              class="gl-btn gl-btn-sm"
+                            >
+                              + @<%= seg.key %>
+                            </button>
+                          <% end %>
 
-                        <%= if @override_results == [] do %>
-                          <div style="padding: 12px; text-align: center;" class="gl-muted">
-                            No matching records found.
-                          </div>
-                        <% end %>
+                          <%= if @segments == [] do %>
+                            <span class="gl-muted">None yet</span>
+                          <% end %>
+                        </div>
+
+                        <button
+                          type="button"
+                          phx-click="switch-view"
+                          phx-value-mode="segments"
+                          class="gl-link-btn"
+                        >
+                          Manage →
+                        </button>
                       </div>
-                    <% else %>
-                      <form
-                        id="raw-override-form"
-                        phx-submit="set-override"
-                        class="gl-form-grid"
-                        style="grid-template-columns: 1fr 2fr auto auto;"
-                      >
-                        <input type="text" name="entity_type" placeholder="type (e.g. user)" required class="gl-input gl-mono" />
-                        <input type="text" name="entity_id" placeholder="entity ID" required class="gl-input gl-mono" />
-                        <select name="enabled" class="gl-select">
-                          <option value="true">Allow</option>
-                          <option value="false">Deny</option>
-                        </select>
-                        <button type="submit" class="gl-btn gl-btn-primary">Set</button>
-                      </form>
-                    <% end %>
-
-                    <div class="gl-section-label">
-                      Active Overrides (<%= length(@selected_flag.overrides) %>)
                     </div>
+                  <% end %>
 
-                    <%= if @selected_flag.overrides == [] do %>
-                      <div class="gl-empty">No overrides set for :<%= @selected_flag.key %>.</div>
-                    <% else %>
-                      <div id="active-overrides-list" class="gl-list">
-                        <%= for o <- @selected_flag.overrides do %>
-                          <div id={"active-override-#{o.entity_type}-#{o.entity_id}"} class="gl-list-row">
-                            <div>
-                              <div class="gl-flex">
-                                <span class={"gl-badge #{if o.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
-                                  <%= if o.enabled, do: "ALLOW", else: "DENY" %>
-                                </span>
-                                <strong><%= o.entity.label %></strong>
-                                <span class="gl-badge"><%= o.entity_type %></span>
+                  <%!-- ==================== SUB-TAB 2: RULES & ROLLOUT ==================== --%>
+                  <%= if @flag_subtab == "rules" do %>
+                    <div id="rules-card" class="gl-card">
+                      <h3 class="gl-card-title">Targeting Rules</h3>
+                      <div class="gl-muted" style="margin-bottom: 12px;">
+                        Enable automatically when any rule matches. No deploy needed.
+                      </div>
+
+                      <%= if @selected_flag.rules != [] do %>
+                        <div id="active-rules-list" class="gl-list" style="margin-bottom: 12px;">
+                          <%= for rule <- @selected_flag.rules do %>
+                            <div id={"rule-row-#{rule["id"]}"} class="gl-list-row">
+                              <div class="gl-flex gl-mono" style="font-size: 12px;">
+                                <span class="gl-badge"><%= rule["field"] %></span>
+                                <span class="gl-muted"><%= rule["op"] %></span>
+                                <span class="gl-badge gl-badge-info">"<%= rule["value"] %>"</span>
                               </div>
-                              <%= if o.note || o.updated_by do %>
-                                <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
-                                  <%= if o.note, do: o.note %>
-                                  <%= if o.note && o.updated_by, do: " · " %>
-                                  <%= if o.updated_by, do: "by #{o.updated_by}" %>
-                                </div>
-                              <% end %>
-                            </div>
-
-                            <div class="gl-flex">
                               <button
                                 type="button"
-                                phx-click="set-override"
-                                phx-value-entity_type={o.entity_type}
-                                phx-value-entity_id={o.entity_id}
-                                phx-value-enabled={if o.enabled, do: "false", else: "true"}
-                                class="gl-btn gl-btn-sm"
-                              >
-                                Switch to <%= if o.enabled, do: "Deny", else: "Allow" %>
-                              </button>
-                              <button
-                                type="button"
-                                id={"remove-override-#{o.entity_type}-#{o.entity_id}"}
-                                phx-click="delete-override"
-                                phx-value-entity_type={o.entity_type}
-                                phx-value-entity_id={o.entity_id}
+                                phx-click="remove-rule"
+                                phx-value-rule_id={rule["id"]}
                                 class="gl-btn gl-btn-sm gl-btn-deny"
-                                title="Remove override"
+                                title="Remove rule"
                               >
                                 &times;
                               </button>
                             </div>
-                          </div>
-                        <% end %>
-                      </div>
-                    <% end %>
-                  </div>
-
-                  <%!-- 3. Reusable Segments Attachment --%>
-                  <div id="flag-segments-card" class="gl-card">
-                    <div class="gl-row" style="margin-bottom: 10px;">
-                      <div>
-                        <h3 class="gl-card-title">Segments</h3>
-                        <div class="gl-muted">
-                          Attach reusable cohorts (e.g. internal staff, beta partners) in one click.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        phx-click="switch-view"
-                        phx-value-mode="segments"
-                        class="gl-btn gl-btn-sm"
-                      >
-                        Manage Segments →
-                      </button>
-                    </div>
-
-                    <%= if @selected_flag.segment_keys != [] do %>
-                      <div id="attached-segments-list" class="gl-flex" style="margin-bottom: 10px;">
-                        <%= for seg_key <- @selected_flag.segment_keys do %>
-                          <span
-                            id={"attached-segment-#{seg_key}"}
-                            class="gl-badge gl-badge-purple gl-mono"
-                            style="padding: 4px 10px; font-size: 11.5px;"
-                          >
-                            @<%= seg_key %>
-                            <button
-                              type="button"
-                              id={"detach-segment-#{seg_key}"}
-                              phx-click="detach-segment"
-                              phx-value-segment_key={seg_key}
-                              style="border:none;background:transparent;color:inherit;cursor:pointer;font-weight:700;margin-left:4px;padding:0;"
-                              title="Detach segment"
-                            >
-                              &times;
-                            </button>
-                          </span>
-                        <% end %>
-                      </div>
-                    <% end %>
-
-                    <% available_segments = Enum.reject(@segments, &(&1.key in @selected_flag.segment_keys)) %>
-                    <%= if available_segments != [] do %>
-                      <div class="gl-flex">
-                        <span class="gl-muted" style="font-size: 11.5px;">Attach:</span>
-                        <%= for seg <- available_segments do %>
-                          <button
-                            type="button"
-                            id={"attach-segment-#{seg.key}"}
-                            phx-click="attach-segment"
-                            phx-value-segment_key={seg.key}
-                            class="gl-btn gl-btn-sm"
-                          >
-                            + @<%= seg.key %>
-                          </button>
-                        <% end %>
-                      </div>
-                    <% else %>
-                      <%= if @segments == [] do %>
-                        <div class="gl-empty">
-                          No reusable segments yet. Switch to the Segments tab to create one.
+                          <% end %>
                         </div>
                       <% end %>
-                    <% end %>
-                  </div>
 
-                  <%!-- 4. Flag-Level Targeting Rules --%>
-                  <div id="rules-card" class="gl-card">
-                    <h3 class="gl-card-title">Targeting Rules</h3>
-                    <div class="gl-muted" style="margin-bottom: 12px;">
-                      Enable automatically when any rule matches. No deploy needed.
-                    </div>
-
-                    <%= if @selected_flag.rules != [] do %>
-                      <div id="active-rules-list" class="gl-list" style="margin-bottom: 12px;">
-                        <%= for rule <- @selected_flag.rules do %>
-                          <div id={"rule-row-#{rule["id"]}"} class="gl-list-row">
-                            <div class="gl-flex gl-mono" style="font-size: 12px;">
-                              <span class="gl-badge"><%= rule["field"] %></span>
-                              <span class="gl-muted"><%= rule["op"] %></span>
-                              <span class="gl-badge gl-badge-info">"<%= rule["value"] %>"</span>
-                            </div>
-                            <button
-                              type="button"
-                              phx-click="remove-rule"
-                              phx-value-rule_id={rule["id"]}
-                              class="gl-btn gl-btn-sm gl-btn-deny"
-                              title="Remove rule"
-                            >
-                              &times;
-                            </button>
-                          </div>
+                      <form
+                        id="add-rule-form"
+                        phx-change="update-rule-draft"
+                        phx-submit="add-rule"
+                        class="gl-form-grid"
+                        style="grid-template-columns: 2fr 1.3fr 1.5fr auto;"
+                      >
+                        <%= if @rule_field_options != [] do %>
+                          <select name="field" class="gl-select">
+                            <%= for {label, val} <- @rule_field_options do %>
+                              <option value={val} selected={@rule_field == val}><%= label %></option>
+                            <% end %>
+                          </select>
+                        <% else %>
+                          <input
+                            type="text"
+                            name="field"
+                            value={@rule_field}
+                            placeholder="entity.attribute"
+                            class="gl-input gl-mono"
+                          />
                         <% end %>
-                      </div>
-                    <% end %>
 
-                    <form
-                      id="add-rule-form"
-                      phx-change="update-rule-draft"
-                      phx-submit="add-rule"
-                      class="gl-form-grid"
-                      style="grid-template-columns: 2fr 1.3fr 1.5fr auto;"
-                    >
-                      <%= if @rule_field_options != [] do %>
-                        <select name="field" class="gl-select">
-                          <%= for {label, val} <- @rule_field_options do %>
-                            <option value={val} selected={@rule_field == val}><%= label %></option>
+                        <select name="op" class="gl-select">
+                          <%= for {label, val} <- @rule_op_options do %>
+                            <option value={val} selected={@rule_op == val}><%= label %></option>
                           <% end %>
                         </select>
-                      <% else %>
+
                         <input
                           type="text"
-                          name="field"
-                          value={@rule_field}
-                          placeholder="entity.attribute"
-                          class="gl-input gl-mono"
+                          name="value"
+                          value={@rule_value}
+                          placeholder="Value..."
+                          class="gl-input"
                         />
+
+                        <button type="submit" class="gl-btn">Add Rule</button>
+                      </form>
+
+                      <%= if @rule_error do %>
+                        <p style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
+                          <%= @rule_error %>
+                        </p>
                       <% end %>
+                    </div>
 
-                      <select name="op" class="gl-select">
-                        <%= for {label, val} <- @rule_op_options do %>
-                          <option value={val} selected={@rule_op == val}><%= label %></option>
-                        <% end %>
-                      </select>
-
-                      <input
-                        type="text"
-                        name="value"
-                        value={@rule_value}
-                        placeholder="Value..."
-                        class="gl-input"
-                      />
-
-                      <button type="submit" class="gl-btn">Add Rule</button>
-                    </form>
-
-                    <%= if @rule_error do %>
-                      <p style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
-                        <%= @rule_error %>
-                      </p>
-                    <% end %>
-                  </div>
-
-                  <%!-- 5. Percentage Rollout & Simulator --%>
-                  <div class="gl-two-col">
                     <div id="rollout-card" class="gl-card">
                       <h3 class="gl-card-title">Percentage Rollout</h3>
                       <div class="gl-muted" style="margin-bottom: 12px;">
                         Deterministic sticky rollout by entity.
                       </div>
 
-                      <form id="rollout-form" phx-submit="save-rollout" class="gl-stack">
-                        <div class="gl-form-grid" style="grid-template-columns: 90px 1fr;">
-                          <input
-                            type="number"
-                            name="rollout_percentage"
-                            min="0"
-                            max="100"
-                            value={@selected_flag.rollout_percentage}
-                            class="gl-input gl-mono"
-                          />
-                          <select name="rollout_by" class="gl-select">
-                            <%= if @entities != [] do %>
-                              <%= for entity <- @entities do %>
-                                <option
-                                  value={entity.type}
-                                  selected={@selected_flag.rollout_by == entity.type}
-                                >
-                                  Sticky by <%= entity.singular %>
-                                </option>
-                              <% end %>
-                            <% else %>
-                              <option value="entity" selected>Sticky by Entity</option>
+                      <form id="rollout-form" phx-submit="save-rollout" class="gl-form-grid" style="grid-template-columns: 90px 1fr auto;">
+                        <input
+                          type="number"
+                          name="rollout_percentage"
+                          min="0"
+                          max="100"
+                          value={@selected_flag.rollout_percentage}
+                          class="gl-input gl-mono"
+                        />
+                        <select name="rollout_by" class="gl-select">
+                          <%= if @entities != [] do %>
+                            <%= for entity <- @entities do %>
+                              <option
+                                value={entity.type}
+                                selected={@selected_flag.rollout_by == entity.type}
+                              >
+                                Sticky by <%= entity.singular %>
+                              </option>
                             <% end %>
-                          </select>
-                        </div>
-                        <div>
-                          <button type="submit" class="gl-btn">Save Rollout</button>
-                        </div>
+                          <% else %>
+                            <option value="entity" selected>Sticky by Entity</option>
+                          <% end %>
+                        </select>
+                        <button type="submit" class="gl-btn">Save Rollout</button>
                       </form>
                     </div>
+                  <% end %>
 
+                  <%!-- ==================== SUB-TAB 3: TEST SIMULATOR ==================== --%>
+                  <%= if @flag_subtab == "test" do %>
                     <div id="simulator-card" class="gl-card">
                       <h3 class="gl-card-title">Test Evaluation</h3>
                       <div class="gl-muted" style="margin-bottom: 12px;">
-                        Check what :<%= @selected_flag.key %> resolves to (doesn't affect stats).
+                        <%= precedence_label(@entities) %> · dry run (doesn't affect eval stats)
                       </div>
 
                       <div class="gl-stack">
@@ -2027,7 +2170,7 @@ defmodule Greenlight.Web.DashboardLive do
                         </div>
                       <% end %>
                     </div>
-                  </div>
+                  <% end %>
                 </div>
               <% end %>
             </section>
@@ -2151,34 +2294,42 @@ defmodule Greenlight.Web.DashboardLive do
                         />
                       </form>
 
-                      <div id="seg-search-results" class="gl-list">
-                        <%= for entity <- @seg_results do %>
-                          <% already? = segment_has_member?(@selected_segment, entity.entity_type, entity.id) %>
-                          <div class="gl-list-row">
-                            <div class="gl-flex">
-                              <strong><%= entity.label %></strong>
-                              <%= for badge <- entity.badges do %>
-                                <span class="gl-badge"><%= badge %></span>
+                      <%= if String.trim(@seg_search) != "" do %>
+                        <div id="seg-search-results" class="gl-list" style="margin-bottom: 12px;">
+                          <%= for entity <- @seg_results do %>
+                            <% already? = segment_has_member?(@selected_segment, entity.entity_type, entity.id) %>
+                            <div class="gl-list-row">
+                              <div class="gl-flex">
+                                <strong><%= entity.label %></strong>
+                                <%= for badge <- entity.badges do %>
+                                  <span class="gl-badge"><%= badge %></span>
+                                <% end %>
+                              </div>
+
+                              <%= if already? do %>
+                                <span class="gl-badge gl-badge-on">Member</span>
+                              <% else %>
+                                <button
+                                  type="button"
+                                  id={"add-seg-member-#{entity.entity_type}-#{entity.id}"}
+                                  phx-click="add-segment-member"
+                                  phx-value-entity_type={entity.entity_type}
+                                  phx-value-entity_id={entity.id}
+                                  class="gl-btn gl-btn-sm gl-btn-allow"
+                                >
+                                  + Add
+                                </button>
                               <% end %>
                             </div>
+                          <% end %>
 
-                            <%= if already? do %>
-                              <span class="gl-badge gl-badge-on">Member</span>
-                            <% else %>
-                              <button
-                                type="button"
-                                id={"add-seg-member-#{entity.entity_type}-#{entity.id}"}
-                                phx-click="add-segment-member"
-                                phx-value-entity_type={entity.entity_type}
-                                phx-value-entity_id={entity.id}
-                                class="gl-btn gl-btn-sm gl-btn-allow"
-                              >
-                                + Add
-                              </button>
-                            <% end %>
-                          </div>
-                        <% end %>
-                      </div>
+                          <%= if @seg_results == [] do %>
+                            <div style="padding: 12px; text-align: center;" class="gl-muted">
+                              No matching records for "<%= @seg_search %>".
+                            </div>
+                          <% end %>
+                        </div>
+                      <% end %>
                     <% end %>
 
                     <div class="gl-section-label">
@@ -2462,12 +2613,12 @@ defmodule Greenlight.Web.DashboardLive do
         <div
           id="gl-palette-modal"
           class="gl-palette-backdrop"
-          phx-click="close-palette"
+          phx-window-keydown="close-palette"
+          phx-key="Escape"
         >
           <div
             class="gl-palette-box"
             phx-click-away="close-palette"
-            onclick="event.stopPropagation()"
           >
             <form
               id="gl-palette-form"
@@ -2564,22 +2715,7 @@ defmodule Greenlight.Web.DashboardLive do
                           <% end %>
                         </div>
 
-                        <%= if @selected_flag do %>
-                          <div class="gl-flex" onclick="event.stopPropagation()">
-                            <button
-                              type="button"
-                              id={"palette-allow-#{item.entity_type}-#{item.id}"}
-                              phx-click="palette-quick-override"
-                              phx-value-type={item.entity_type}
-                              phx-value-id={item.id}
-                              phx-value-enabled="true"
-                              class="gl-btn gl-btn-sm gl-btn-allow"
-                              title={"Allow :#{@selected_flag.key}"}
-                            >
-                              Allow :<%= @selected_flag.key %>
-                            </button>
-                          </div>
-                        <% end %>
+                        <span class="gl-muted" style="font-size: 11px;">Open →</span>
                       </div>
                   <% end %>
                 <% end %>
@@ -2595,6 +2731,163 @@ defmodule Greenlight.Web.DashboardLive do
             <div class="gl-palette-foot">
               <span>↑↓ navigate · ↵ open</span>
               <span>Esc to close</span>
+            </div>
+          </div>
+        </div>
+      <% end %>
+
+      <%!-- MCP Agent Leases Modal --%>
+      <%= if @mcp_modal_open do %>
+        <div
+          id="gl-mcp-modal"
+          class="gl-palette-backdrop"
+          phx-window-keydown="close-mcp-modal"
+          phx-key="Escape"
+        >
+          <div
+            class="gl-palette-box"
+            style="max-width: 640px;"
+            phx-click-away="close-mcp-modal"
+          >
+            <div class="gl-palette-head" style="justify-content: space-between;">
+              <div>
+                <strong style="font-size: 14px;">MCP Agent Leases</strong>
+                <div class="gl-muted">
+                  Grant time-bounded, flag-scoped MCP access (auto-expires &amp; revocable anytime).
+                </div>
+              </div>
+              <button
+                type="button"
+                id="close-mcp-modal-btn"
+                phx-click="close-mcp-modal"
+                class="gl-btn gl-btn-sm"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div style="padding: 16px; max-height: 70vh; overflow-y: auto;">
+              <%= if @mcp_minted_token do %>
+                <div
+                  id="mcp-minted-token-box"
+                  class="gl-card"
+                  style="border-color: var(--gl-accent); background: var(--gl-accent-soft); padding: 12px 14px;"
+                >
+                  <div class="gl-row" style="margin-bottom: 6px;">
+                    <strong style="color: var(--gl-accent-text);">
+                      Lease created — copy now (shown once)
+                    </strong>
+                  </div>
+                  <input
+                    type="text"
+                    id="mcp-minted-token-value"
+                    readonly
+                    value={@mcp_minted_token.raw}
+                    onclick="this.select()"
+                    class="gl-input gl-mono"
+                    style="background: var(--gl-card);"
+                  />
+                  <div class="gl-muted" style="font-size: 11px; margin-top: 6px;">
+                    Pass as <code class="gl-mono">Authorization: Bearer &lt;token&gt;</code> or <code class="gl-mono">lease_token</code> arg on any tool call.
+                  </div>
+                </div>
+              <% end %>
+
+              <form id="mint-mcp-token-form" phx-submit="mint-mcp-token" class="gl-stack" style="margin-bottom: 16px;">
+                <div class="gl-form-grid" style="grid-template-columns: 1.5fr 1fr;">
+                  <input
+                    type="text"
+                    name="label"
+                    value={@mcp_form_label}
+                    placeholder="Label (e.g. Sentry Rollout Agent)"
+                    required
+                    class="gl-input"
+                  />
+                  <select name="ttl_minutes" class="gl-select">
+                    <option value="10" selected={@mcp_form_ttl == "10"}>10 minutes</option>
+                    <option value="60" selected={@mcp_form_ttl == "60"}>1 hour</option>
+                    <option value="600" selected={@mcp_form_ttl == "600"}>10 hours</option>
+                    <option value="1440" selected={@mcp_form_ttl == "1440"}>24 hours</option>
+                  </select>
+                </div>
+
+                <div class="gl-form-grid" style="grid-template-columns: 1fr 1fr auto;">
+                  <select name="scope" class="gl-select">
+                    <option value="all" selected={@mcp_form_scope == "all"}>Scope: All flags</option>
+                    <%= for flag <- @flags do %>
+                      <option value={flag.key} selected={@mcp_form_scope == flag.key}>
+                        Only :<%= flag.key %>
+                      </option>
+                    <% end %>
+                  </select>
+
+                  <select name="access" class="gl-select">
+                    <option value="read" selected={@mcp_form_access == "read"}>Read only</option>
+                    <option value="write" selected={@mcp_form_access == "write"}>Read + Write (overrides)</option>
+                    <option value="admin" selected={@mcp_form_access == "admin"}>Read + Write + Rollout/Admin</option>
+                  </select>
+
+                  <button type="submit" class="gl-btn gl-btn-primary">Mint Lease</button>
+                </div>
+
+                <%= if @mcp_form_error do %>
+                  <p style="color: var(--gl-danger-text); margin: 0; font-size: 12px;">
+                    <%= @mcp_form_error %>
+                  </p>
+                <% end %>
+              </form>
+
+              <div class="gl-section-label" style="margin-top: 4px;">
+                Leases (<%= length(@mcp_tokens) %>)
+              </div>
+
+              <%= if @mcp_tokens == [] do %>
+                <div class="gl-empty">No MCP agent leases minted yet.</div>
+              <% else %>
+                <div id="mcp-tokens-list" class="gl-list">
+                  <%= for tok <- @mcp_tokens do %>
+                    <div id={"mcp-token-#{tok.id}"} class="gl-list-row">
+                      <div>
+                        <div class="gl-flex">
+                          <strong><%= tok.label %></strong>
+                          <span class="gl-mono gl-muted" style="font-size: 11px;"><%= tok.token_prefix %>…</span>
+                          <span class={"gl-badge #{mcp_status_class(tok.status)}"}>
+                            <%= tok.status %>
+                          </span>
+                          <%= for p <- tok.permissions do %>
+                            <span class="gl-badge"><%= p %></span>
+                          <% end %>
+                          <%= if tok.allowed_flags != [] do %>
+                            <span class="gl-badge gl-badge-purple gl-mono">
+                              <%= Enum.map_join(tok.allowed_flags, ", ", &":#{&1}") %>
+                            </span>
+                          <% else %>
+                            <span class="gl-badge">all flags</span>
+                          <% end %>
+                        </div>
+                        <div class="gl-muted" style="font-size: 11px; margin-top: 3px;">
+                          <%= format_lease_expiry(tok.expires_at, tok.status) %>
+                          <%= if tok.last_used_at do %>
+                            · last used <%= format_relative_time(tok.last_used_at) %>
+                          <% end %>
+                        </div>
+                      </div>
+
+                      <%= if tok.status == :active do %>
+                        <button
+                          type="button"
+                          id={"revoke-mcp-token-#{tok.id}"}
+                          phx-click="revoke-mcp-token"
+                          phx-value-id={tok.id}
+                          class="gl-btn gl-btn-sm gl-btn-deny"
+                        >
+                          Revoke
+                        </button>
+                      <% end %>
+                    </div>
+                  <% end %>
+                </div>
+              <% end %>
             </div>
           </div>
         </div>
@@ -2776,6 +3069,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:segments, segments)
       |> assign(:selected_key, selected_key)
       |> assign(:selected_segment_key, selected_segment_key)
+      |> maybe_reload_mcp_tokens()
       |> sync_selected_assigns()
       |> recompute_simulation()
 
@@ -2796,6 +3090,12 @@ defmodule Greenlight.Web.DashboardLive do
         socket
     end
   end
+
+  defp maybe_reload_mcp_tokens(%{assigns: %{mcp_modal_open: true}} = socket) do
+    assign(socket, :mcp_tokens, Greenlight.list_mcp_tokens())
+  end
+
+  defp maybe_reload_mcp_tokens(socket), do: socket
 
   defp sync_selected_assigns(socket) do
     selected_flag = Enum.find(socket.assigns.flags, &(&1.key == socket.assigns.selected_key))
@@ -2917,6 +3217,24 @@ defmodule Greenlight.Web.DashboardLive do
   defp health_badge(:ready_to_cleanup), do: {"Ready to clean up", "gl-badge-warn"}
   defp health_badge(:active), do: {"Active", "gl-badge-on"}
   defp health_badge(:unused), do: {"Unused", ""}
+
+  defp mcp_status_class(:active), do: "gl-badge-on"
+  defp mcp_status_class(:revoked), do: "gl-badge-deny"
+  defp mcp_status_class(:expired), do: ""
+
+  defp format_lease_expiry(%DateTime{} = expires_at, :active) do
+    diff = max(0, DateTime.diff(expires_at, DateTime.utc_now(), :second))
+
+    cond do
+      diff < 60 -> "expires in #{diff}s"
+      diff < 3600 -> "expires in #{div(diff, 60)}m"
+      diff < 86_400 -> "expires in #{div(diff, 3600)}h #{rem(div(diff, 60), 60)}m"
+      true -> "expires in #{div(diff, 86_400)}d"
+    end
+  end
+
+  defp format_lease_expiry(_dt, :revoked), do: "revoked"
+  defp format_lease_expiry(_dt, :expired), do: "expired"
 
   defp format_relative_time(nil), do: "Never"
 

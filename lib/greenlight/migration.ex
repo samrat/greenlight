@@ -23,7 +23,7 @@ defmodule Greenlight.Migration do
 
   use Ecto.Migration
 
-  @latest_version 3
+  @latest_version 4
 
   def up(opts \\ []) do
     version = Keyword.get(opts, :version, :all)
@@ -33,6 +33,7 @@ defmodule Greenlight.Migration do
         up_v1(opts)
         up_v2()
         up_v3()
+        up_v4()
 
       1 ->
         up_v1(opts)
@@ -42,6 +43,9 @@ defmodule Greenlight.Migration do
 
       3 ->
         up_v3()
+
+      4 ->
+        up_v4()
     end
   end
 
@@ -50,9 +54,13 @@ defmodule Greenlight.Migration do
 
     case version do
       :all ->
+        down_v4()
         down_v3()
         down_v2()
         down_v1()
+
+      4 ->
+        down_v4()
 
       3 ->
         down_v3()
@@ -173,6 +181,30 @@ defmodule Greenlight.Migration do
       ADD COLUMN IF NOT EXISTS eval_false_count bigint NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS last_evaluated_at timestamp(0) without time zone
     """)
+  end
+
+  defp up_v4 do
+    create_if_not_exists table(:feature_flag_mcp_tokens, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :label, :string, null: false
+      add :token_prefix, :string, null: false
+      add :token_hash, :string, null: false
+      add :permissions, {:array, :string}, null: false, default: fragment("ARRAY['read']::text[]")
+      add :allowed_flags, {:array, :string}, null: false, default: fragment("'{}'::text[]")
+      add :expires_at, :utc_datetime, null: false
+      add :revoked_at, :utc_datetime
+      add :last_used_at, :utc_datetime
+      add :created_by, :string
+
+      timestamps(type: :utc_datetime)
+    end
+
+    create_if_not_exists unique_index(:feature_flag_mcp_tokens, [:token_hash])
+    create_if_not_exists index(:feature_flag_mcp_tokens, [:expires_at])
+  end
+
+  defp down_v4 do
+    drop_if_exists table(:feature_flag_mcp_tokens)
   end
 
   defp down_v3 do
