@@ -22,6 +22,7 @@ defmodule Greenlight.Flag do
     field :rollout_percentage, :integer, default: 0
     field :rollout_by, :string, default: ""
     field :rules, {:array, :map}, default: []
+    field :segment_keys, {:array, :string}, default: []
 
     has_many :overrides, Greenlight.Override, foreign_key: :flag_id
 
@@ -32,10 +33,19 @@ defmodule Greenlight.Flag do
 
   def changeset(flag, attrs) do
     flag
-    |> cast(attrs, [:key, :description, :enabled, :rollout_percentage, :rollout_by, :rules])
+    |> cast(attrs, [
+      :key,
+      :description,
+      :enabled,
+      :rollout_percentage,
+      :rollout_by,
+      :rules,
+      :segment_keys
+    ])
     |> normalize_key()
     |> normalize_description()
     |> normalize_rollout_by()
+    |> normalize_segment_keys()
     |> normalize_rules()
     |> validate_required([:key, :enabled, :rollout_percentage, :rollout_by])
     |> validate_length(:key, min: 2, max: 64)
@@ -94,6 +104,28 @@ defmodule Greenlight.Flag do
         put_change(changeset, :rollout_by, current |> String.trim() |> String.downcase())
 
       true ->
+        changeset
+    end
+  end
+
+  defp normalize_segment_keys(changeset) do
+    case fetch_change(changeset, :segment_keys) do
+      :error ->
+        changeset
+
+      {:ok, nil} ->
+        put_change(changeset, :segment_keys, [])
+
+      {:ok, keys} when is_list(keys) ->
+        normalized =
+          keys
+          |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.downcase()))
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.uniq()
+
+        put_change(changeset, :segment_keys, normalized)
+
+      _ ->
         changeset
     end
   end

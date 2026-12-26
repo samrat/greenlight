@@ -2,7 +2,7 @@ defmodule Greenlight.Migration do
   @moduledoc """
   Versioned Ecto migrations for `Greenlight`.
 
-  Usage inside an application migration:
+  Fresh installation (runs all versions up to latest):
 
       defmodule MyApp.Repo.Migrations.CreateGreenlight do
         use Ecto.Migration
@@ -11,13 +11,55 @@ defmodule Greenlight.Migration do
         def down, do: Greenlight.Migration.down()
       end
 
-  Pass `migrate_fun_with_flags: true` to `up/1` to copy existing boolean and
-  actor toggles from `fun_with_flags_toggles` without dropping the legacy table.
+  Upgrading an existing installation to v2 (adds reusable segments):
+
+      defmodule MyApp.Repo.Migrations.UpgradeGreenlightToV2 do
+        use Ecto.Migration
+
+        def up, do: Greenlight.Migration.up(version: 2)
+        def down, do: Greenlight.Migration.down(version: 2)
+      end
   """
 
   use Ecto.Migration
 
+  @latest_version 2
+
   def up(opts \\ []) do
+    version = Keyword.get(opts, :version, :all)
+
+    case version do
+      :all ->
+        up_v1(opts)
+        up_v2()
+
+      1 ->
+        up_v1(opts)
+
+      2 ->
+        up_v2()
+    end
+  end
+
+  def down(opts \\ []) do
+    version = Keyword.get(opts, :version, :all)
+
+    case version do
+      :all ->
+        down_v2()
+        down_v1()
+
+      2 ->
+        down_v2()
+
+      1 ->
+        down_v1()
+    end
+  end
+
+  def latest_version, do: @latest_version
+
+  defp up_v1(opts) do
     create_if_not_exists table(:feature_flags, primary_key: false) do
       add :id, :binary_id, primary_key: true
       add :key, :string, null: false
@@ -95,7 +137,32 @@ defmodule Greenlight.Migration do
     end
   end
 
-  def down(_opts \\ []) do
+  defp up_v2 do
+    create_if_not_exists table(:feature_flag_segments, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :key, :string, null: false
+      add :name, :string, null: false
+      add :description, :string, null: false, default: ""
+      add :rules, :jsonb, null: false, default: fragment("'[]'::jsonb")
+      add :members, :jsonb, null: false, default: fragment("'[]'::jsonb")
+
+      timestamps(type: :utc_datetime)
+    end
+
+    create_if_not_exists unique_index(:feature_flag_segments, [:key])
+
+    execute("""
+    ALTER TABLE feature_flags
+    ADD COLUMN IF NOT EXISTS segment_keys text[] NOT NULL DEFAULT '{}'
+    """)
+  end
+
+  defp down_v2 do
+    execute("ALTER TABLE feature_flags DROP COLUMN IF EXISTS segment_keys")
+    drop_if_exists table(:feature_flag_segments)
+  end
+
+  defp down_v1 do
     drop_if_exists table(:feature_flag_overrides)
     drop_if_exists table(:feature_flags)
   end

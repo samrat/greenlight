@@ -2,9 +2,13 @@ defmodule Greenlight.Web.DashboardLive do
   @moduledoc """
   Standalone, self-contained Phoenix LiveView dashboard for `Greenlight`.
 
-  Ships its own scoped CSS (`#gl-root`) with light and dark theme support so it
-  renders cleanly inside any Phoenix application without Tailwind or Bootstrap
-  conflicts.
+  Includes:
+    * **Flags view** — Global switch, Live Eval Telemetry + stale-flag health,
+      searchable entity Allow/Deny overrides, reusable Segments attach/detach,
+      runtime targeting rules, percentage rollout, and a live evaluation simulator.
+    * **Segments view** — Create and manage reusable cohorts combining hand-picked
+      entity members and attribute rules.
+    * **By Entity view** — Inspect and toggle every flag for a single user/team/org.
   """
 
   use Phoenix.LiveView
@@ -43,9 +47,16 @@ defmodule Greenlight.Web.DashboardLive do
       end
 
     flags = Greenlight.list_flags()
+    segments = Greenlight.list_segments()
 
     selected_key =
       case flags do
+        [first | _] -> first.key
+        [] -> nil
+      end
+
+    selected_segment_key =
+      case segments do
         [first | _] -> first.key
         [] -> nil
       end
@@ -71,25 +82,43 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:entities, entities)
       |> assign(:view_mode, "flags")
       |> assign(:flags, flags)
+      |> assign(:segments, segments)
       |> assign(:flag_filter, "")
       |> assign(:selected_key, selected_key)
+      |> assign(:selected_segment_key, selected_segment_key)
       |> assign(:notice, nil)
+      # New flag form
       |> assign(:show_new_form, false)
       |> assign(:new_flag_key, "")
       |> assign(:new_flag_description, "")
       |> assign(:new_flag_error, nil)
+      # New segment form
+      |> assign(:show_new_segment_form, false)
+      |> assign(:new_segment_key, "")
+      |> assign(:new_segment_name, "")
+      |> assign(:new_segment_description, "")
+      |> assign(:new_segment_error, nil)
       # Override entity search
       |> assign(:override_entity_type, default_entity_type)
       |> assign(:override_search, "")
       |> assign(:override_note, "")
       |> assign(:override_results, initial_override_results)
-      # Rule builder
+      # Segment member search
+      |> assign(:seg_entity_type, default_entity_type)
+      |> assign(:seg_search, "")
+      |> assign(:seg_results, initial_override_results)
+      # Rule builder (flags)
       |> assign(:rule_field_options, rule_field_options)
       |> assign(:rule_op_options, @rule_op_options)
       |> assign(:rule_field, default_rule_field)
       |> assign(:rule_op, "equals")
       |> assign(:rule_value, "")
       |> assign(:rule_error, nil)
+      # Rule builder (segments)
+      |> assign(:seg_rule_field, default_rule_field)
+      |> assign(:seg_rule_op, "ends_with")
+      |> assign(:seg_rule_value, "")
+      |> assign(:seg_rule_error, nil)
       # Live simulator
       |> assign(:sim_searches, %{})
       |> assign(:sim_results, %{})
@@ -101,7 +130,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:lookup_results, initial_lookup_results)
       |> assign(:selected_entity, nil)
       |> assign(:entity_flags, [])
-      |> sync_selected_flag_assigns()
+      |> sync_selected_assigns()
       |> recompute_simulation()
 
     {:ok, socket}
@@ -115,7 +144,7 @@ defmodule Greenlight.Web.DashboardLive do
   def handle_info(_msg, socket), do: {:noreply, socket}
 
   # ---------------------------------------------------------------------------
-  # Events
+  # Navigation & Filtering Events
   # ---------------------------------------------------------------------------
 
   @impl true
@@ -123,22 +152,37 @@ defmodule Greenlight.Web.DashboardLive do
     {:noreply, assign(socket, :notice, nil)}
   end
 
-  def handle_event("switch-view", %{"mode" => mode}, socket) when mode in ~w(flags entity) do
+  def handle_event("switch-view", %{"mode" => mode}, socket)
+      when mode in ~w(flags segments entity) do
     socket =
       socket
       |> assign(:view_mode, mode)
+      |> assign(:show_new_form, false)
+      |> assign(:show_new_segment_form, false)
       |> then(fn s ->
-        if mode == "entity" and is_binary(s.assigns.lookup_entity_type) do
-          results =
-            Greenlight.search_entities(
-              s.assigns.lookup_entity_type,
-              s.assigns.lookup_search,
-              10
-            )
+        cond do
+          mode == "entity" and is_binary(s.assigns.lookup_entity_type) ->
+            results =
+              Greenlight.search_entities(
+                s.assigns.lookup_entity_type,
+                s.assigns.lookup_search,
+                10
+              )
 
-          assign(s, :lookup_results, results)
-        else
-          s
+            assign(s, :lookup_results, results)
+
+          mode == "segments" and is_binary(s.assigns.seg_entity_type) ->
+            results =
+              Greenlight.search_entities(
+                s.assigns.seg_entity_type,
+                s.assigns.seg_search,
+                8
+              )
+
+            assign(s, :seg_results, results)
+
+          true ->
+            s
         end
       end)
 
@@ -154,11 +198,20 @@ defmodule Greenlight.Web.DashboardLive do
       socket
       |> assign(:selected_key, key)
       |> assign(:rule_error, nil)
-      |> sync_selected_flag_assigns()
+      |> sync_selected_assigns()
       |> recompute_simulation()
 
     {:noreply, socket}
   end
+
+  def handle_event("reset-flag-stats", %{"key" => key}, socket) do
+    Greenlight.reset_stats(key)
+    {:noreply, socket |> reload_all() |> set_notice(:success, "Reset evaluation stats for :#{key}")}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Flag CRUD & Global Toggle
+  # ---------------------------------------------------------------------------
 
   def handle_event("toggle-new-form", _params, socket) do
     {:noreply,
@@ -247,6 +300,223 @@ defmodule Greenlight.Web.DashboardLive do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Flag <-> Segment Attachment
+  # ---------------------------------------------------------------------------
+
+  def handle_event("attach-segment", %{"segment_key" => seg_key}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.attach_segment(key, seg_key) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Attached @#{seg_key} to :#{key}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("detach-segment", %{"segment_key" => seg_key}, socket) do
+    case socket.assigns.selected_key do
+      nil ->
+        {:noreply, socket}
+
+      key ->
+        case Greenlight.detach_segment(key, seg_key) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Detached @#{seg_key} from :#{key}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Segments CRUD, Members & Rules
+  # ---------------------------------------------------------------------------
+
+  def handle_event("toggle-new-segment-form", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:show_new_segment_form, not socket.assigns.show_new_segment_form)
+     |> assign(:new_segment_error, nil)}
+  end
+
+  def handle_event(
+        "create-segment",
+        %{"key" => key, "name" => name, "description" => desc},
+        socket
+      ) do
+    case Greenlight.create_segment(%{key: key, name: name, description: desc}) do
+      {:ok, seg} ->
+        {:noreply,
+         socket
+         |> assign(:show_new_segment_form, false)
+         |> assign(:new_segment_key, "")
+         |> assign(:new_segment_name, "")
+         |> assign(:new_segment_description, "")
+         |> assign(:new_segment_error, nil)
+         |> assign(:selected_segment_key, seg.key)
+         |> reload_all()
+         |> set_notice(:success, "Created segment @#{seg.key}")}
+
+      {:error, cs} ->
+        {:noreply,
+         socket
+         |> assign(:new_segment_key, key)
+         |> assign(:new_segment_name, name)
+         |> assign(:new_segment_description, desc)
+         |> assign(:new_segment_error, format_changeset_error(cs))}
+    end
+  end
+
+  def handle_event("select-segment", %{"key" => key}, socket) do
+    {:noreply,
+     socket
+     |> assign(:selected_segment_key, key)
+     |> assign(:seg_rule_error, nil)
+     |> sync_selected_assigns()}
+  end
+
+  def handle_event("delete-segment", %{"key" => key}, socket) do
+    case Greenlight.delete_segment(key) do
+      {:ok, _} ->
+        segments = Greenlight.list_segments()
+
+        next_seg =
+          case segments do
+            [first | _] -> first.key
+            [] -> nil
+          end
+
+        {:noreply,
+         socket
+         |> assign(:selected_segment_key, next_seg)
+         |> reload_all()
+         |> set_notice(:success, "Deleted segment @#{key}")}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not delete segment.")}
+    end
+  end
+
+  def handle_event("set-seg-entity-type", %{"type" => type}, socket) do
+    if valid_entity_type?(socket.assigns.entities, type) do
+      results = Greenlight.search_entities(type, socket.assigns.seg_search, 8)
+      {:noreply, socket |> assign(:seg_entity_type, type) |> assign(:seg_results, results)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("search-seg-entities", %{"q" => q}, socket) do
+    results =
+      if is_binary(socket.assigns.seg_entity_type),
+        do: Greenlight.search_entities(socket.assigns.seg_entity_type, q, 8),
+        else: []
+
+    {:noreply, socket |> assign(:seg_search, q || "") |> assign(:seg_results, results)}
+  end
+
+  def handle_event("add-segment-member", %{"entity_type" => type, "entity_id" => id}, socket) do
+    case socket.assigns.selected_segment_key do
+      nil ->
+        {:noreply, socket}
+
+      seg_key ->
+        case Greenlight.add_segment_member(seg_key, type, id) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Added #{type} to @#{seg_key}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("remove-segment-member", %{"entity_type" => type, "entity_id" => id}, socket) do
+    case socket.assigns.selected_segment_key do
+      nil ->
+        {:noreply, socket}
+
+      seg_key ->
+        case Greenlight.remove_segment_member(seg_key, type, id) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> reload_all()
+             |> set_notice(:success, "Removed #{type} from @#{seg_key}")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("update-seg-rule-draft", params, socket) do
+    {:noreply,
+     socket
+     |> assign(:seg_rule_field, Map.get(params, "field", socket.assigns.seg_rule_field))
+     |> assign(:seg_rule_op, Map.get(params, "op", socket.assigns.seg_rule_op))
+     |> assign(:seg_rule_value, Map.get(params, "value", socket.assigns.seg_rule_value))
+     |> assign(:seg_rule_error, nil)}
+  end
+
+  def handle_event("add-segment-rule", %{"field" => field, "op" => op, "value" => value}, socket) do
+    case socket.assigns.selected_segment_key do
+      nil ->
+        {:noreply, socket}
+
+      seg_key ->
+        case Greenlight.add_segment_rule(seg_key, %{field: field, op: op, value: value}) do
+          {:ok, _} ->
+            {:noreply,
+             socket
+             |> assign(:seg_rule_value, "")
+             |> assign(:seg_rule_error, nil)
+             |> reload_all()
+             |> set_notice(:success, "Added rule to @#{seg_key}")}
+
+          {:error, cs} ->
+            {:noreply, assign(socket, :seg_rule_error, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  def handle_event("remove-segment-rule", %{"rule_id" => rule_id}, socket) do
+    case socket.assigns.selected_segment_key do
+      nil ->
+        {:noreply, socket}
+
+      seg_key ->
+        case Greenlight.remove_segment_rule(seg_key, rule_id) do
+          {:ok, _} ->
+            {:noreply, socket |> reload_all() |> set_notice(:success, "Removed segment rule")}
+
+          {:error, cs} ->
+            {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+        end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Overrides, Rules, Rollout, Simulator & Entity Matrix Events
+  # ---------------------------------------------------------------------------
 
   def handle_event("set-override-entity-type", %{"type" => type}, socket) do
     if valid_entity_type?(socket.assigns.entities, type) do
@@ -456,7 +726,7 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   # ---------------------------------------------------------------------------
-  # Render (100% self-contained scoped CSS — zero Tailwind/Bootstrap dependency)
+  # Render
   # ---------------------------------------------------------------------------
 
   @impl true
@@ -483,6 +753,8 @@ defmodule Greenlight.Web.DashboardLive do
           --gl-danger-text: #b91c1c;
           --gl-info-soft: rgba(14, 165, 233, 0.12);
           --gl-info-text: #0369a1;
+          --gl-purple-soft: rgba(139, 92, 246, 0.12);
+          --gl-purple-text: #6d28d9;
           --gl-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
           min-height: 100vh;
           background: var(--gl-bg);
@@ -510,6 +782,8 @@ defmodule Greenlight.Web.DashboardLive do
           --gl-danger-text: #f87171;
           --gl-info-soft: rgba(56, 189, 248, 0.15);
           --gl-info-text: #38bdf8;
+          --gl-purple-soft: rgba(167, 139, 250, 0.16);
+          --gl-purple-text: #c4b5fd;
           --gl-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
         }
         #gl-root *, #gl-root *::before, #gl-root *::after { box-sizing: border-box; }
@@ -531,16 +805,18 @@ defmodule Greenlight.Web.DashboardLive do
           display: inline-block;
         }
         #gl-root .gl-title { font-size: 15px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
-        #gl-root .gl-back {
-          color: var(--gl-muted); text-decoration: none; font-size: 12px; font-weight: 500;
-        }
+        #gl-root .gl-back { color: var(--gl-muted); text-decoration: none; font-size: 12px; font-weight: 500; }
         #gl-root .gl-back:hover { color: var(--gl-text); }
         #gl-root .gl-sep { color: var(--gl-border-strong); }
         #gl-root .gl-main { max-width: 1200px; margin: 0 auto; padding: 20px; }
         #gl-root .gl-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start; }
         #gl-root .gl-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+        #gl-root .gl-stats-strip {
+          display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 12px;
+          margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--gl-border); align-items: center;
+        }
         @media (max-width: 900px) {
-          #gl-root .gl-grid, #gl-root .gl-two-col { grid-template-columns: 1fr; }
+          #gl-root .gl-grid, #gl-root .gl-two-col, #gl-root .gl-stats-strip { grid-template-columns: 1fr; }
         }
         #gl-root .gl-card {
           background: var(--gl-card);
@@ -600,13 +876,14 @@ defmodule Greenlight.Web.DashboardLive do
         #gl-root .gl-seg button.is-allow { background: var(--gl-accent); color: #fff; }
         #gl-root .gl-seg button.is-deny { background: var(--gl-danger); color: #fff; }
         #gl-root .gl-badge {
-          display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 9999px;
+          display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 9999px;
           font-size: 10.5px; font-weight: 600; background: var(--gl-subtle); color: var(--gl-muted);
         }
         #gl-root .gl-badge-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
         #gl-root .gl-badge-warn { background: var(--gl-warn-soft); color: var(--gl-warn-text); }
         #gl-root .gl-badge-deny { background: var(--gl-danger-soft); color: var(--gl-danger-text); }
         #gl-root .gl-badge-info { background: var(--gl-info-soft); color: var(--gl-info-text); }
+        #gl-root .gl-badge-purple { background: var(--gl-purple-soft); color: var(--gl-purple-text); }
         #gl-root .gl-flag-item {
           background: var(--gl-card); border: 1px solid var(--gl-border); border-radius: 10px;
           padding: 12px 14px; cursor: pointer; transition: border-color 0.12s ease;
@@ -667,6 +944,10 @@ defmodule Greenlight.Web.DashboardLive do
         }
         #gl-root .gl-sim-on { background: var(--gl-accent-soft); color: var(--gl-accent-text); }
         #gl-root .gl-sim-off { background: var(--gl-subtle); color: var(--gl-muted); }
+        #gl-root .gl-bar {
+          height: 5px; border-radius: 9999px; background: var(--gl-subtle); overflow: hidden; margin-top: 4px;
+        }
+        #gl-root .gl-bar-fill { height: 100%; background: var(--gl-accent); }
       </style>
 
       <%!-- Top Bar --%>
@@ -683,17 +964,26 @@ defmodule Greenlight.Web.DashboardLive do
           </div>
 
           <div class="gl-flex">
-            <%= if @entities != [] do %>
-              <div id="flags-view-switcher" class="gl-seg">
-                <button
-                  type="button"
-                  id="view-tab-flags"
-                  phx-click="switch-view"
-                  phx-value-mode="flags"
-                  class={if @view_mode == "flags", do: "is-active", else: ""}
-                >
-                  Flags
-                </button>
+            <div id="flags-view-switcher" class="gl-seg">
+              <button
+                type="button"
+                id="view-tab-flags"
+                phx-click="switch-view"
+                phx-value-mode="flags"
+                class={if @view_mode == "flags", do: "is-active", else: ""}
+              >
+                Flags
+              </button>
+              <button
+                type="button"
+                id="view-tab-segments"
+                phx-click="switch-view"
+                phx-value-mode="segments"
+                class={if @view_mode == "segments", do: "is-active", else: ""}
+              >
+                Segments (<%= length(@segments) %>)
+              </button>
+              <%= if @entities != [] do %>
                 <button
                   type="button"
                   id="view-tab-entity"
@@ -703,17 +993,28 @@ defmodule Greenlight.Web.DashboardLive do
                 >
                   <%= entity_tab_label(@entities) %>
                 </button>
-              </div>
-            <% end %>
+              <% end %>
+            </div>
 
-            <button
-              type="button"
-              id="new-flag-btn"
-              phx-click="toggle-new-form"
-              class="gl-btn gl-btn-primary"
-            >
-              + New Flag
-            </button>
+            <%= if @view_mode == "segments" do %>
+              <button
+                type="button"
+                id="new-segment-btn"
+                phx-click="toggle-new-segment-form"
+                class="gl-btn gl-btn-primary"
+              >
+                + New Segment
+              </button>
+            <% else %>
+              <button
+                type="button"
+                id="new-flag-btn"
+                phx-click="toggle-new-form"
+                class="gl-btn gl-btn-primary"
+              >
+                + New Flag
+              </button>
+            <% end %>
           </div>
         </div>
       </header>
@@ -773,6 +1074,54 @@ defmodule Greenlight.Web.DashboardLive do
           </section>
         <% end %>
 
+        <%!-- Create Segment Card --%>
+        <%= if @show_new_segment_form do %>
+          <section id="new-segment-card" class="gl-card" style="border-color: var(--gl-accent);">
+            <div class="gl-row" style="margin-bottom: 12px;">
+              <h2 class="gl-card-title">Create Reusable Segment</h2>
+              <button type="button" phx-click="toggle-new-segment-form" class="gl-btn gl-btn-sm">&times;</button>
+            </div>
+
+            <form
+              id="create-segment-form"
+              phx-submit="create-segment"
+              class="gl-form-grid"
+              style="grid-template-columns: 1fr 1fr 1.5fr auto;"
+            >
+              <input
+                type="text"
+                name="key"
+                value={@new_segment_key}
+                placeholder="key (e.g. beta_partners)"
+                required
+                class="gl-input gl-mono"
+              />
+              <input
+                type="text"
+                name="name"
+                value={@new_segment_name}
+                placeholder="Display name (e.g. Beta Partners)"
+                required
+                class="gl-input"
+              />
+              <input
+                type="text"
+                name="description"
+                value={@new_segment_description}
+                placeholder="Who belongs in this segment?"
+                class="gl-input"
+              />
+              <button type="submit" class="gl-btn gl-btn-primary">Create</button>
+            </form>
+
+            <%= if @new_segment_error do %>
+              <p id="new-segment-error" style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
+                <%= @new_segment_error %>
+              </p>
+            <% end %>
+          </section>
+        <% end %>
+
         <%!-- ===================== VIEW 1: FLAGS MASTER-DETAIL ===================== --%>
         <%= if @view_mode == "flags" do %>
           <div class="gl-grid">
@@ -803,6 +1152,11 @@ defmodule Greenlight.Web.DashboardLive do
                         <div class="gl-flex">
                           <strong class="gl-mono" style="font-size: 12.5px;">:<%= flag.key %></strong>
                           <span class={"gl-badge #{badge_class}"}><%= badge_label %></span>
+                          <%= if flag.health == :ready_to_cleanup do %>
+                            <span class="gl-badge gl-badge-warn" title="Globally ON with no overrides">
+                              Cleanup?
+                            </span>
+                          <% end %>
                         </div>
                         <%= if flag.description != "" do %>
                           <div class="gl-muted" style="margin-top: 4px;"><%= flag.description %></div>
@@ -821,9 +1175,18 @@ defmodule Greenlight.Web.DashboardLive do
 
                     <div class="gl-muted" style="margin-top: 8px; font-size: 11px;">
                       <%= length(flag.overrides) %> override<%= if length(flag.overrides) == 1, do: "", else: "s" %>
+                      <%= if flag.segment_keys != [] do %>
+                        · <%= length(flag.segment_keys) %> segment<%= if length(flag.segment_keys) == 1, do: "", else: "s" %>
+                      <% end %>
                       · <%= length(flag.rules) %> rule<%= if length(flag.rules) == 1, do: "", else: "s" %>
                       <%= if flag.rollout_percentage > 0 do %>
-                        · <%= flag.rollout_percentage %>% (<%= flag.rollout_by %>)
+                        · <%= flag.rollout_percentage %>%
+                      <% end %>
+                      ·
+                      <%= if flag.stats.total > 0 do %>
+                        <%= flag.stats.total %> evals (<%= flag.stats.true_pct %>% true)
+                      <% else %>
+                        0 evals
                       <% end %>
                     </div>
                   </div>
@@ -843,7 +1206,7 @@ defmodule Greenlight.Web.DashboardLive do
                 </div>
               <% else %>
                 <div id="flag-detail-panel">
-                  <%!-- 1. Header & Global Switch --%>
+                  <%!-- 1. Header, Global Switch & Live Eval Telemetry Strip --%>
                   <div class="gl-card">
                     <div class="gl-row-start">
                       <div>
@@ -851,6 +1214,10 @@ defmodule Greenlight.Web.DashboardLive do
                           <h2 class="gl-mono" style="margin: 0; font-size: 16px;">:<%= @selected_flag.key %></h2>
                           <span class={"gl-badge #{if @selected_flag.registered?, do: "gl-badge-info", else: ""}"}>
                             <%= if @selected_flag.registered?, do: "Registered", else: "Custom" %>
+                          </span>
+                          <% {health_label, health_class} = health_badge(@selected_flag.health) %>
+                          <span id="flag-health-badge" class={"gl-badge #{health_class}"}>
+                            <%= health_label %>
                           </span>
                         </div>
                         <div class="gl-muted" style="margin-top: 4px;">
@@ -898,6 +1265,42 @@ defmodule Greenlight.Web.DashboardLive do
                       />
                       <button type="submit" class="gl-btn">Save Note</button>
                     </form>
+
+                    <%!-- Live Telemetry Strip --%>
+                    <div id="flag-stats-strip" class="gl-stats-strip">
+                      <div>
+                        <div class="gl-muted" style="font-size: 11px;">Evaluations (node)</div>
+                        <strong class="gl-mono" style="font-size: 15px;">
+                          <%= @selected_flag.stats.total %>
+                        </strong>
+                      </div>
+                      <div>
+                        <div class="gl-row" style="font-size: 11px;">
+                          <span class="gl-muted">True Rate</span>
+                          <span class="gl-mono"><%= @selected_flag.stats.true_pct %>%</span>
+                        </div>
+                        <div class="gl-bar">
+                          <div class="gl-bar-fill" style={"width: #{@selected_flag.stats.true_pct}%;"}></div>
+                        </div>
+                      </div>
+                      <div>
+                        <div class="gl-muted" style="font-size: 11px;">Last Evaluated</div>
+                        <strong style="font-size: 12.5px;">
+                          <%= format_relative_time(@selected_flag.stats.last_evaluated_at) %>
+                        </strong>
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          id="reset-stats-btn"
+                          phx-click="reset-flag-stats"
+                          phx-value-key={@selected_flag.key}
+                          class="gl-btn gl-btn-sm"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   <%!-- 2. Entity Overrides --%>
@@ -906,7 +1309,7 @@ defmodule Greenlight.Web.DashboardLive do
                       <div>
                         <h3 class="gl-card-title"><%= overrides_heading(@entities) %></h3>
                         <div class="gl-muted">
-                          Allow or Deny this flag for specific targets. Overrides always win over global &amp; rules.
+                          Allow or Deny this flag for specific targets. Overrides always win over global, segments &amp; rules.
                         </div>
                       </div>
 
@@ -1076,7 +1479,75 @@ defmodule Greenlight.Web.DashboardLive do
                     <% end %>
                   </div>
 
-                  <%!-- 3. Targeting Rules --%>
+                  <%!-- 3. Reusable Segments Attachment --%>
+                  <div id="flag-segments-card" class="gl-card">
+                    <div class="gl-row" style="margin-bottom: 10px;">
+                      <div>
+                        <h3 class="gl-card-title">Segments</h3>
+                        <div class="gl-muted">
+                          Attach reusable cohorts (e.g. internal staff, beta partners) in one click.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        phx-click="switch-view"
+                        phx-value-mode="segments"
+                        class="gl-btn gl-btn-sm"
+                      >
+                        Manage Segments →
+                      </button>
+                    </div>
+
+                    <%= if @selected_flag.segment_keys != [] do %>
+                      <div id="attached-segments-list" class="gl-flex" style="margin-bottom: 10px;">
+                        <%= for seg_key <- @selected_flag.segment_keys do %>
+                          <span
+                            id={"attached-segment-#{seg_key}"}
+                            class="gl-badge gl-badge-purple gl-mono"
+                            style="padding: 4px 10px; font-size: 11.5px;"
+                          >
+                            @<%= seg_key %>
+                            <button
+                              type="button"
+                              id={"detach-segment-#{seg_key}"}
+                              phx-click="detach-segment"
+                              phx-value-segment_key={seg_key}
+                              style="border:none;background:transparent;color:inherit;cursor:pointer;font-weight:700;margin-left:4px;padding:0;"
+                              title="Detach segment"
+                            >
+                              &times;
+                            </button>
+                          </span>
+                        <% end %>
+                      </div>
+                    <% end %>
+
+                    <% available_segments = Enum.reject(@segments, &(&1.key in @selected_flag.segment_keys)) %>
+                    <%= if available_segments != [] do %>
+                      <div class="gl-flex">
+                        <span class="gl-muted" style="font-size: 11.5px;">Attach:</span>
+                        <%= for seg <- available_segments do %>
+                          <button
+                            type="button"
+                            id={"attach-segment-#{seg.key}"}
+                            phx-click="attach-segment"
+                            phx-value-segment_key={seg.key}
+                            class="gl-btn gl-btn-sm"
+                          >
+                            + @<%= seg.key %>
+                          </button>
+                        <% end %>
+                      </div>
+                    <% else %>
+                      <%= if @segments == [] do %>
+                        <div class="gl-empty">
+                          No reusable segments yet. Switch to the Segments tab to create one.
+                        </div>
+                      <% end %>
+                    <% end %>
+                  </div>
+
+                  <%!-- 4. Flag-Level Targeting Rules --%>
                   <div id="rules-card" class="gl-card">
                     <h3 class="gl-card-title">Targeting Rules</h3>
                     <div class="gl-muted" style="margin-bottom: 12px;">
@@ -1153,7 +1624,7 @@ defmodule Greenlight.Web.DashboardLive do
                     <% end %>
                   </div>
 
-                  <%!-- 4. Percentage Rollout & Simulator --%>
+                  <%!-- 5. Percentage Rollout & Simulator --%>
                   <div class="gl-two-col">
                     <div id="rollout-card" class="gl-card">
                       <h3 class="gl-card-title">Percentage Rollout</h3>
@@ -1195,7 +1666,7 @@ defmodule Greenlight.Web.DashboardLive do
                     <div id="simulator-card" class="gl-card">
                       <h3 class="gl-card-title">Test Evaluation</h3>
                       <div class="gl-muted" style="margin-bottom: 12px;">
-                        Check what :<%= @selected_flag.key %> resolves to and why.
+                        Check what :<%= @selected_flag.key %> resolves to (doesn't affect stats).
                       </div>
 
                       <div class="gl-stack">
@@ -1270,7 +1741,265 @@ defmodule Greenlight.Web.DashboardLive do
           </div>
         <% end %>
 
-        <%!-- ===================== VIEW 2: BY ENTITY MATRIX ===================== --%>
+        <%!-- ===================== VIEW 2: SEGMENTS ===================== --%>
+        <%= if @view_mode == "segments" do %>
+          <div id="segments-view" class="gl-grid">
+            <aside class="gl-stack">
+              <div id="segments-list" class="gl-stack">
+                <%= for seg <- @segments do %>
+                  <div
+                    id={"segment-row-#{seg.key}"}
+                    phx-click="select-segment"
+                    phx-value-key={seg.key}
+                    class={"gl-flag-item #{if @selected_segment_key == seg.key, do: "is-selected", else: ""}"}
+                  >
+                    <div class="gl-flex">
+                      <strong class="gl-mono" style="font-size: 12.5px;">@<%= seg.key %></strong>
+                      <span class="gl-badge gl-badge-purple"><%= seg.name %></span>
+                    </div>
+                    <%= if seg.description != "" do %>
+                      <div class="gl-muted" style="margin-top: 4px;"><%= seg.description %></div>
+                    <% end %>
+                    <div class="gl-muted" style="margin-top: 8px; font-size: 11px;">
+                      <%= length(seg.members) %> member<%= if length(seg.members) == 1, do: "", else: "s" %>
+                      · <%= length(seg.rules) %> rule<%= if length(seg.rules) == 1, do: "", else: "s" %>
+                      · <%= length(seg.flag_keys) %> flag<%= if length(seg.flag_keys) == 1, do: "", else: "s" %>
+                    </div>
+                  </div>
+                <% end %>
+
+                <%= if @segments == [] do %>
+                  <div class="gl-empty">
+                    No segments yet. Click "+ New Segment" to create a reusable cohort like @internal_staff or @beta_partners.
+                  </div>
+                <% end %>
+              </div>
+            </aside>
+
+            <section>
+              <%= if is_nil(@selected_segment) do %>
+                <div class="gl-card">
+                  <div class="gl-empty">
+                    Select or create a segment to add hand-picked members and targeting rules.
+                  </div>
+                </div>
+              <% else %>
+                <div id="segment-detail-panel">
+                  <div class="gl-card">
+                    <div class="gl-row-start">
+                      <div>
+                        <div class="gl-flex">
+                          <h2 class="gl-mono" style="margin: 0; font-size: 16px;">@<%= @selected_segment.key %></h2>
+                          <span class="gl-badge gl-badge-purple"><%= @selected_segment.name %></span>
+                        </div>
+                        <%= if @selected_segment.description != "" do %>
+                          <div class="gl-muted" style="margin-top: 4px;"><%= @selected_segment.description %></div>
+                        <% end %>
+                        <%= if @selected_segment.flag_keys != [] do %>
+                          <div class="gl-flex" style="margin-top: 8px;">
+                            <span class="gl-muted" style="font-size: 11px;">Used by flags:</span>
+                            <%= for fk <- @selected_segment.flag_keys do %>
+                              <span class="gl-badge gl-mono">:<%= fk %></span>
+                            <% end %>
+                          </div>
+                        <% end %>
+                      </div>
+
+                      <button
+                        type="button"
+                        id="delete-segment-btn"
+                        phx-click="delete-segment"
+                        phx-value-key={@selected_segment.key}
+                        data-confirm={"Delete segment @#{@selected_segment.key} and detach it from all flags?"}
+                        class="gl-btn gl-btn-deny"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  <%!-- Segment Members --%>
+                  <div id="segment-members-card" class="gl-card">
+                    <div class="gl-row" style="margin-bottom: 12px;">
+                      <div>
+                        <h3 class="gl-card-title">Hand-Picked Members</h3>
+                        <div class="gl-muted">
+                          Add specific records to @<%= @selected_segment.key %>.
+                        </div>
+                      </div>
+
+                      <%= if @entities != [] do %>
+                        <div class="gl-seg">
+                          <%= for entity <- @entities do %>
+                            <button
+                              type="button"
+                              id={"seg-type-#{entity.type}"}
+                              phx-click="set-seg-entity-type"
+                              phx-value-type={entity.type}
+                              class={if @seg_entity_type == entity.type, do: "is-active", else: ""}
+                            >
+                              <%= entity.title %>
+                            </button>
+                          <% end %>
+                        </div>
+                      <% end %>
+                    </div>
+
+                    <%= if @entities != [] do %>
+                      <form phx-change="search-seg-entities" style="margin-bottom: 10px;">
+                        <input
+                          type="text"
+                          id="seg-search-input"
+                          name="q"
+                          value={@seg_search}
+                          phx-debounce="150"
+                          placeholder={search_placeholder(@entities, @seg_entity_type)}
+                          class="gl-input"
+                        />
+                      </form>
+
+                      <div id="seg-search-results" class="gl-list">
+                        <%= for entity <- @seg_results do %>
+                          <% already? = segment_has_member?(@selected_segment, entity.entity_type, entity.id) %>
+                          <div class="gl-list-row">
+                            <div class="gl-flex">
+                              <strong><%= entity.label %></strong>
+                              <%= for badge <- entity.badges do %>
+                                <span class="gl-badge"><%= badge %></span>
+                              <% end %>
+                            </div>
+
+                            <%= if already? do %>
+                              <span class="gl-badge gl-badge-on">Member</span>
+                            <% else %>
+                              <button
+                                type="button"
+                                id={"add-seg-member-#{entity.entity_type}-#{entity.id}"}
+                                phx-click="add-segment-member"
+                                phx-value-entity_type={entity.entity_type}
+                                phx-value-entity_id={entity.id}
+                                class="gl-btn gl-btn-sm gl-btn-allow"
+                              >
+                                + Add
+                              </button>
+                            <% end %>
+                          </div>
+                        <% end %>
+                      </div>
+                    <% end %>
+
+                    <div class="gl-section-label">
+                      Members (<%= length(@selected_segment.members) %>)
+                    </div>
+
+                    <%= if @selected_segment.members == [] do %>
+                      <div class="gl-empty">No hand-picked members in @<%= @selected_segment.key %>.</div>
+                    <% else %>
+                      <div id="segment-active-members" class="gl-list">
+                        <%= for m <- @selected_segment.members do %>
+                          <div id={"seg-member-#{m.entity_type}-#{m.entity_id}"} class="gl-list-row">
+                            <div class="gl-flex">
+                              <strong><%= m.entity.label %></strong>
+                              <span class="gl-badge"><%= m.entity_type %></span>
+                            </div>
+                            <button
+                              type="button"
+                              id={"remove-seg-member-#{m.entity_type}-#{m.entity_id}"}
+                              phx-click="remove-segment-member"
+                              phx-value-entity_type={m.entity_type}
+                              phx-value-entity_id={m.entity_id}
+                              class="gl-btn gl-btn-sm gl-btn-deny"
+                            >
+                              &times;
+                            </button>
+                          </div>
+                        <% end %>
+                      </div>
+                    <% end %>
+                  </div>
+
+                  <%!-- Segment Rules --%>
+                  <div id="segment-rules-card" class="gl-card">
+                    <h3 class="gl-card-title">Segment Rules</h3>
+                    <div class="gl-muted" style="margin-bottom: 12px;">
+                      Anyone matching any rule below automatically belongs to @<%= @selected_segment.key %>.
+                    </div>
+
+                    <%= if @selected_segment.rules != [] do %>
+                      <div id="segment-active-rules" class="gl-list" style="margin-bottom: 12px;">
+                        <%= for rule <- @selected_segment.rules do %>
+                          <div class="gl-list-row">
+                            <div class="gl-flex gl-mono" style="font-size: 12px;">
+                              <span class="gl-badge"><%= rule["field"] %></span>
+                              <span class="gl-muted"><%= rule["op"] %></span>
+                              <span class="gl-badge gl-badge-info">"<%= rule["value"] %>"</span>
+                            </div>
+                            <button
+                              type="button"
+                              phx-click="remove-segment-rule"
+                              phx-value-rule_id={rule["id"]}
+                              class="gl-btn gl-btn-sm gl-btn-deny"
+                            >
+                              &times;
+                            </button>
+                          </div>
+                        <% end %>
+                      </div>
+                    <% end %>
+
+                    <form
+                      id="add-segment-rule-form"
+                      phx-change="update-seg-rule-draft"
+                      phx-submit="add-segment-rule"
+                      class="gl-form-grid"
+                      style="grid-template-columns: 2fr 1.3fr 1.5fr auto;"
+                    >
+                      <%= if @rule_field_options != [] do %>
+                        <select name="field" class="gl-select">
+                          <%= for {label, val} <- @rule_field_options do %>
+                            <option value={val} selected={@seg_rule_field == val}><%= label %></option>
+                          <% end %>
+                        </select>
+                      <% else %>
+                        <input
+                          type="text"
+                          name="field"
+                          value={@seg_rule_field}
+                          placeholder="entity.attribute"
+                          class="gl-input gl-mono"
+                        />
+                      <% end %>
+
+                      <select name="op" class="gl-select">
+                        <%= for {label, val} <- @rule_op_options do %>
+                          <option value={val} selected={@seg_rule_op == val}><%= label %></option>
+                        <% end %>
+                      </select>
+
+                      <input
+                        type="text"
+                        name="value"
+                        value={@seg_rule_value}
+                        placeholder="Value..."
+                        class="gl-input"
+                      />
+
+                      <button type="submit" class="gl-btn">Add Rule</button>
+                    </form>
+
+                    <%= if @seg_rule_error do %>
+                      <p style="color: var(--gl-danger-text); margin: 8px 0 0 0; font-size: 12px;">
+                        <%= @seg_rule_error %>
+                      </p>
+                    <% end %>
+                  </div>
+                </div>
+              <% end %>
+            </section>
+          </div>
+        <% end %>
+
+        <%!-- ===================== VIEW 3: BY ENTITY MATRIX ===================== --%>
         <%= if @view_mode == "entity" and @entities != [] do %>
           <div id="entity-lookup-view" class="gl-grid">
             <aside class="gl-stack">
@@ -1427,6 +2156,7 @@ defmodule Greenlight.Web.DashboardLive do
 
   defp reload_all(socket) do
     flags = Greenlight.list_flags()
+    segments = Greenlight.list_segments()
 
     selected_key =
       cond do
@@ -1435,11 +2165,25 @@ defmodule Greenlight.Web.DashboardLive do
         true -> nil
       end
 
+    selected_segment_key =
+      cond do
+        Enum.any?(segments, &(&1.key == socket.assigns.selected_segment_key)) ->
+          socket.assigns.selected_segment_key
+
+        segments != [] ->
+          hd(segments).key
+
+        true ->
+          nil
+      end
+
     socket =
       socket
       |> assign(:flags, flags)
+      |> assign(:segments, segments)
       |> assign(:selected_key, selected_key)
-      |> sync_selected_flag_assigns()
+      |> assign(:selected_segment_key, selected_segment_key)
+      |> sync_selected_assigns()
       |> recompute_simulation()
 
     case socket.assigns.selected_entity do
@@ -1459,9 +2203,15 @@ defmodule Greenlight.Web.DashboardLive do
     end
   end
 
-  defp sync_selected_flag_assigns(socket) do
+  defp sync_selected_assigns(socket) do
     selected_flag = Enum.find(socket.assigns.flags, &(&1.key == socket.assigns.selected_key))
-    assign(socket, :selected_flag, selected_flag)
+
+    selected_segment =
+      Enum.find(socket.assigns.segments, &(&1.key == socket.assigns.selected_segment_key))
+
+    socket
+    |> assign(:selected_flag, selected_flag)
+    |> assign(:selected_segment, selected_segment)
   end
 
   defp recompute_simulation(socket) do
@@ -1471,9 +2221,9 @@ defmodule Greenlight.Web.DashboardLive do
 
       key ->
         opts =
-          Enum.map(socket.assigns.sim_picks, fn {type, %{id: id}} ->
-            {"#{type}_id", id}
-          end)
+          socket.assigns.sim_picks
+          |> Enum.map(fn {type, %{id: id}} -> {"#{type}_id", id} end)
+          |> Keyword.put(:track, false)
 
         {enabled?, reason} = Greenlight.evaluate(key, opts)
 
@@ -1523,7 +2273,7 @@ defmodule Greenlight.Web.DashboardLive do
         list -> Enum.map_join(list, " → ", &"#{&1.singular} override")
       end
 
-    "Precedence: #{prefix} → Global ON → Rules → % Rollout → Default"
+    "Precedence: #{prefix} → Global ON → Segments → Rules → % Rollout → Default"
   end
 
   defp search_placeholder(entities, type) do
@@ -1558,15 +2308,45 @@ defmodule Greenlight.Web.DashboardLive do
 
   defp flag_status_badge(flag) do
     cond do
-      flag.enabled -> {"Global ON", "gl-badge-on"}
-      flag.overrides != [] or flag.rules != [] or flag.rollout_percentage > 0 -> {"Targeted", "gl-badge-warn"}
-      true -> {"OFF", ""}
+      flag.enabled ->
+        {"Global ON", "gl-badge-on"}
+
+      flag.overrides != [] or flag.segment_keys != [] or flag.rules != [] or
+          flag.rollout_percentage > 0 ->
+        {"Targeted", "gl-badge-warn"}
+
+      true ->
+        {"OFF", ""}
+    end
+  end
+
+  defp health_badge(:ready_to_cleanup), do: {"Ready to clean up", "gl-badge-warn"}
+  defp health_badge(:active), do: {"Active", "gl-badge-on"}
+  defp health_badge(:unused), do: {"Unused", ""}
+
+  defp format_relative_time(nil), do: "Never"
+
+  defp format_relative_time(%DateTime{} = dt) do
+    diff = max(0, DateTime.diff(DateTime.utc_now(), dt, :second))
+
+    cond do
+      diff < 5 -> "just now"
+      diff < 60 -> "#{diff}s ago"
+      diff < 3600 -> "#{div(diff, 60)}m ago"
+      diff < 86_400 -> "#{div(diff, 3600)}h ago"
+      true -> "#{div(diff, 86_400)}d ago"
     end
   end
 
   defp override_for_entity(flag, entity_type, entity_id) do
     Enum.find(flag.overrides, fn o ->
       o.entity_type == entity_type and o.entity_id == entity_id
+    end)
+  end
+
+  defp segment_has_member?(segment, entity_type, entity_id) do
+    Enum.any?(segment.members, fn m ->
+      m.entity_type == entity_type and m.entity_id == entity_id
     end)
   end
 end

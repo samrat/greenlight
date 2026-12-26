@@ -1,30 +1,24 @@
 defmodule Greenlight do
   @moduledoc """
   Self-hosted feature flags for Elixir & Phoenix backed by your existing Ecto
-  database + ETS cache, with automatic Ecto schema discovery, runtime targeting
-  rules, `async: true` process test overrides, and a standalone LiveView dashboard.
-
-  Add `Greenlight` directly to your application's supervision tree:
-
-      children = [
-        MyApp.Repo,
-        {Phoenix.PubSub, name: MyApp.PubSub},
-        Greenlight
-      ]
+  database + ETS cache, with automatic Ecto schema discovery, reusable segments,
+  runtime targeting rules, live evaluation telemetry, `async: true` process
+  test overrides, and a standalone LiveView dashboard.
 
   ## Evaluation Precedence
 
   1. Process-scoped test override (`put_test_override/2`)
   2. Explicit entity overrides, in configured `entities:` order (first = highest precedence)
   3. Global `enabled` toggle
-  4. Runtime attribute targeting rules (e.g. `user.email ends_with "@company.com"`)
-  5. Deterministic percentage rollout sticky by configured `rollout_by` entity
-  6. Registered flag default (or `false`)
+  4. Attached Segments (hand-picked members or segment rules)
+  5. Flag-level runtime attribute targeting rules
+  6. Deterministic percentage rollout sticky by configured `rollout_by` entity
+  7. Registered flag default (or `false`)
   """
 
   import Ecto.Query, warn: false
 
-  alias Greenlight.{Cache, Config, Entity, Flag, Override}
+  alias Greenlight.{Cache, Config, Entity, Flag, Override, Segment, Stats}
 
   @test_override_dict_key :greenlight_test_overrides
 
@@ -33,7 +27,7 @@ defmodule Greenlight do
   end
 
   # ---------------------------------------------------------------------------
-  # Registry & Config Accessors
+  # Registry, Stats & Config Accessors
   # ---------------------------------------------------------------------------
 
   def known_flags, do: Config.known_flags()
@@ -42,6 +36,11 @@ defmodule Greenlight do
   def rule_field_options, do: Entity.rule_field_options()
   def topic, do: Config.topic()
   def pubsub, do: Config.pubsub()
+
+  def stats(flag), do: Stats.get(normalize_key(flag))
+  def all_stats, do: Stats.all()
+  def reset_stats(:all), do: Stats.reset(:all)
+  def reset_stats(flag), do: Stats.reset(normalize_key(flag))
 
   # ---------------------------------------------------------------------------
   # Evaluation API
@@ -52,18 +51,32 @@ defmodule Greenlight do
     result
   end
 
+  @doc """
+  Evaluates `flag` for the given context and returns `{boolean, reason}`.
+
+  Pass `track: false` inside `opts` (keyword list) to evaluate without
+  incrementing live telemetry counters (used by the dashboard simulator).
+  """
   def evaluate(flag, opts \\ []) do
     flag_key = normalize_key(flag)
+    {track?, eval_opts} = extract_track_opt(opts)
 
-    case get_test_override(flag_key) do
-      {:ok, value} ->
-        {value, :test_override}
+    {result, reason} =
+      case get_test_override(flag_key) do
+        {:ok, value} ->
+          {value, :test_override}
 
-      :none ->
-        ctx = normalize_context(opts)
-        snapshot = load_cached_snapshot(flag_key)
-        evaluate_snapshot(flag_key, snapshot, ctx)
+        :none ->
+          ctx = normalize_context(eval_opts)
+          snapshot = load_cached_snapshot(flag_key)
+          evaluate_snapshot(flag_key, snapshot, ctx)
+      end
+
+    if track? do
+      Stats.record(flag_key, result, reason)
     end
+
+    {result, reason}
   end
 
   # ---------------------------------------------------------------------------
@@ -85,7 +98,7 @@ defmodule Greenlight do
   end
 
   # ---------------------------------------------------------------------------
-  # Mutation API
+  # Flag Mutation API
   # ---------------------------------------------------------------------------
 
   def enable(flag, opts \\ []) do
@@ -221,6 +234,30 @@ defmodule Greenlight do
     end
   end
 
+  @doc """
+  Attaches a reusable segment (by key) to `flag`.
+  """
+  def attach_segment(flag, segment_key) do
+    seg_key = normalize_key(segment_key)
+
+    with {:ok, record} <- ensure_flag(flag) do
+      next_keys = Enum.uniq((record.segment_keys || []) ++ [seg_key])
+      update_flag(record, %{segment_keys: next_keys})
+    end
+  end
+
+  @doc """
+  Detaches a reusable segment (by key) from `flag`.
+  """
+  def detach_segment(flag, segment_key) do
+    seg_key = normalize_key(segment_key)
+
+    with {:ok, record} <- ensure_flag(flag) do
+      next_keys = Enum.reject(record.segment_keys || [], &(&1 == seg_key))
+      update_flag(record, %{segment_keys: next_keys})
+    end
+  end
+
   def ensure_flag(flag) do
     key = normalize_key(flag)
     repo = Config.repo()
@@ -258,6 +295,154 @@ defmodule Greenlight do
   end
 
   # ---------------------------------------------------------------------------
+  # Segments API
+  # ---------------------------------------------------------------------------
+
+  def list_segments do
+    segments =
+      from(s in Segment, order_by: [asc: s.key])
+      |> Config.repo().all()
+
+    flags_by_segment =
+      from(f in Flag, select: {f.key, f.segment_keys})
+      |> Config.repo().all()
+      |> Enum.reduce(%{}, fn {flag_key, seg_keys}, acc ->
+        Enum.reduce(seg_keys || [], acc, fn sk, inner ->
+          Map.update(inner, sk, [flag_key], &[flag_key | &1])
+        end)
+      end)
+
+    hydrate_segments(segments, flags_by_segment)
+  end
+
+  def get_segment(segment_key) do
+    key = normalize_key(segment_key)
+
+    case Config.repo().get_by(Segment, key: key) do
+      nil ->
+        nil
+
+      %Segment{} = seg ->
+        attached_flags =
+          from(f in Flag, where: ^key in f.segment_keys, select: f.key, order_by: [asc: f.key])
+          |> Config.repo().all()
+
+        [hydrated] = hydrate_segments([seg], %{key => attached_flags})
+        hydrated
+    end
+  end
+
+  def create_segment(attrs) when is_map(attrs) do
+    %Segment{}
+    |> Segment.changeset(attrs)
+    |> Config.repo().insert()
+    |> tap_segment_broadcast()
+  end
+
+  def update_segment(%Segment{} = segment, attrs) when is_map(attrs) do
+    segment
+    |> Segment.changeset(attrs)
+    |> Config.repo().update()
+    |> tap_segment_broadcast()
+  end
+
+  def update_segment(segment_key, attrs)
+      when (is_binary(segment_key) or is_atom(segment_key)) and is_map(attrs) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil -> {:error, :not_found}
+      %Segment{} = seg -> update_segment(seg, attrs)
+    end
+  end
+
+  def delete_segment(%Segment{key: key} = segment) do
+    repo = Config.repo()
+
+    # Detach from any flags referencing this segment
+    from(f in Flag, where: ^key in f.segment_keys)
+    |> repo.all()
+    |> Enum.each(fn flag ->
+      next_keys = Enum.reject(flag.segment_keys || [], &(&1 == key))
+
+      flag
+      |> Flag.changeset(%{segment_keys: next_keys})
+      |> repo.update()
+      |> tap_broadcast()
+    end)
+
+    segment
+    |> repo.delete()
+    |> tap_segment_broadcast()
+  end
+
+  def delete_segment(segment_key) when is_binary(segment_key) or is_atom(segment_key) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil -> {:error, :not_found}
+      %Segment{} = seg -> delete_segment(seg)
+    end
+  end
+
+  def add_segment_member(segment_key, entity_type, entity_id) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil ->
+        {:error, :not_found}
+
+      %Segment{} = seg ->
+        entry = %{
+          "entity_type" => normalize_key(entity_type),
+          "entity_id" => to_string(entity_id)
+        }
+
+        update_segment(seg, %{members: (seg.members || []) ++ [entry]})
+    end
+  end
+
+  def remove_segment_member(segment_key, entity_type, entity_id) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil ->
+        {:error, :not_found}
+
+      %Segment{} = seg ->
+        type_str = normalize_key(entity_type)
+        id_str = to_string(entity_id)
+
+        remaining =
+          Enum.reject(seg.members || [], fn m ->
+            m["entity_type"] == type_str and m["entity_id"] == id_str
+          end)
+
+        update_segment(seg, %{members: remaining})
+    end
+  end
+
+  def add_segment_rule(segment_key, rule_attrs) when is_map(rule_attrs) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil ->
+        {:error, :not_found}
+
+      %Segment{} = seg ->
+        new_rule = %{
+          "id" => Ecto.UUID.generate(),
+          "field" => to_string(Map.get(rule_attrs, "field") || Map.get(rule_attrs, :field) || ""),
+          "op" => to_string(Map.get(rule_attrs, "op") || Map.get(rule_attrs, :op) || ""),
+          "value" => to_string(Map.get(rule_attrs, "value") || Map.get(rule_attrs, :value) || "")
+        }
+
+        update_segment(seg, %{rules: (seg.rules || []) ++ [new_rule]})
+    end
+  end
+
+  def remove_segment_rule(segment_key, rule_id) when is_binary(rule_id) do
+    case Config.repo().get_by(Segment, key: normalize_key(segment_key)) do
+      nil ->
+        {:error, :not_found}
+
+      %Segment{} = seg ->
+        remaining = Enum.reject(seg.rules || [], &(Map.get(&1, "id") == rule_id))
+        update_segment(seg, %{rules: remaining})
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Dashboard Queries
   # ---------------------------------------------------------------------------
 
@@ -283,6 +468,7 @@ defmodule Greenlight do
           rollout_percentage: 0,
           rollout_by: Config.default_rollout_by(),
           rules: [],
+          segment_keys: [],
           overrides: []
         }
       end)
@@ -319,6 +505,7 @@ defmodule Greenlight do
                   rollout_percentage: 0,
                   rollout_by: Config.default_rollout_by(),
                   rules: [],
+                  segment_keys: [],
                   overrides: []
                 }
               ])
@@ -353,7 +540,7 @@ defmodule Greenlight do
                 o.entity_type == type and o.entity_id == id_str
               end)
 
-            {effective_enabled, reason} = evaluate(flag.key, eval_ctx)
+            {effective_enabled, reason} = evaluate(flag.key, Keyword.put([ctx: eval_ctx], :track, false))
 
             %{
               flag: flag,
@@ -384,6 +571,7 @@ defmodule Greenlight do
   end
 
   def format_reason(:global), do: "Global ON"
+  def format_reason({:segment, seg_key}), do: "Segment @#{seg_key}"
 
   def format_reason({:rule, %{"field" => f, "op" => op, "value" => v}}),
     do: "Rule: #{f} #{op} #{v}"
@@ -418,7 +606,29 @@ defmodule Greenlight do
             rollout_percentage: flag.rollout_percentage,
             rollout_by: rollout_by,
             rules: flag.rules || [],
+            segment_keys: flag.segment_keys || [],
             overrides: overrides
+          }
+      end
+    end)
+  end
+
+  defp load_cached_segment(segment_key) do
+    Cache.fetch({:segment, segment_key}, fn ->
+      case Config.repo().get_by(Segment, key: segment_key) do
+        nil ->
+          :not_found
+
+        %Segment{} = seg ->
+          member_set =
+            MapSet.new(seg.members || [], fn m ->
+              {m["entity_type"], m["entity_id"]}
+            end)
+
+          %{
+            key: seg.key,
+            rules: seg.rules || [],
+            member_set: member_set
           }
       end
     end)
@@ -443,15 +653,48 @@ defmodule Greenlight do
         if snapshot.enabled do
           {true, :global}
         else
-          case match_rules(snapshot.rules, ctx) do
-            {:matched, rule} ->
-              {true, {:rule, rule}}
-
-            :no_match ->
-              evaluate_rollout(flag_key, snapshot, ctx)
-          end
+          evaluate_targeting(flag_key, snapshot, ctx)
         end
     end
+  end
+
+  defp evaluate_targeting(flag_key, snapshot, ctx) do
+    case match_segments(snapshot.segment_keys, ctx) do
+      {:matched, seg_key} ->
+        {true, {:segment, seg_key}}
+
+      :no_match ->
+        case match_rules(snapshot.rules, ctx) do
+          {:matched, rule} ->
+            {true, {:rule, rule}}
+
+          :no_match ->
+            evaluate_rollout(flag_key, snapshot, ctx)
+        end
+    end
+  end
+
+  defp match_segments([], _ctx), do: :no_match
+
+  defp match_segments(segment_keys, ctx) when is_list(segment_keys) do
+    Enum.find_value(segment_keys, :no_match, fn seg_key ->
+      case load_cached_segment(seg_key) do
+        :not_found ->
+          nil
+
+        segment ->
+          if segment_matches?(segment, ctx), do: {:matched, seg_key}, else: nil
+      end
+    end)
+  end
+
+  defp segment_matches?(%{member_set: member_set, rules: rules}, ctx) do
+    member_match? =
+      Enum.any?(ctx.ids, fn {type, id} ->
+        MapSet.member?(member_set, {type, id})
+      end)
+
+    member_match? or match_rules(rules, ctx) != :no_match
   end
 
   defp match_override(overrides, %{ids: ids}) when map_size(ids) == 0 or map_size(overrides) == 0,
@@ -564,6 +807,21 @@ defmodule Greenlight do
   # ---------------------------------------------------------------------------
   # Context Normalization
   # ---------------------------------------------------------------------------
+
+  defp extract_track_opt(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      {track?, rest} = Keyword.pop(opts, :track, true)
+
+      case Keyword.get(rest, :ctx) do
+        %{ids: _, records: _} = prebuilt -> {track?, prebuilt}
+        _ -> {track?, rest}
+      end
+    else
+      {true, opts}
+    end
+  end
+
+  defp extract_track_opt(other), do: {true, other}
 
   defp normalize_context(%{ids: ids, records: records}) when is_map(ids) and is_map(records),
     do: %{ids: ids, records: records}
@@ -714,6 +972,7 @@ defmodule Greenlight do
       |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
 
     known_by_key = Config.known_flags_by_key()
+    stats_map = Stats.all()
 
     Enum.map(flags, fn flag ->
       hydrated_overrides =
@@ -741,7 +1000,9 @@ defmodule Greenlight do
       rollout_by =
         if flag.rollout_by in [nil, ""], do: Config.default_rollout_by(), else: flag.rollout_by
 
-      %{
+      flag_stats = Map.get(stats_map, flag.key, Stats.get(flag.key))
+
+      base = %{
         id: flag.id,
         key: flag.key,
         description:
@@ -750,10 +1011,54 @@ defmodule Greenlight do
         rollout_percentage: flag.rollout_percentage || 0,
         rollout_by: rollout_by,
         rules: flag.rules || [],
+        segment_keys: flag.segment_keys || [],
         overrides: hydrated_overrides,
         registered?: meta != nil,
         persisted?: flag.id != nil,
-        updated_at: flag.updated_at
+        updated_at: flag.updated_at,
+        stats: flag_stats
+      }
+
+      Map.put(base, :health, Stats.classify_health(base, flag_stats))
+    end)
+  end
+
+  defp hydrate_segments(segments, flags_by_segment) do
+    all_members = Enum.flat_map(segments, &(&1.members || []))
+
+    summaries_by_type =
+      all_members
+      |> Enum.group_by(& &1["entity_type"], & &1["entity_id"])
+      |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
+
+    Enum.map(segments, fn seg ->
+      hydrated_members =
+        Enum.map(seg.members || [], fn m ->
+          type = m["entity_type"]
+          id = m["entity_id"]
+
+          entity =
+            summaries_by_type
+            |> Map.get(type, %{})
+            |> Map.get(id) ||
+              Entity.missing_summary(type, id)
+
+          %{
+            entity_type: type,
+            entity_id: id,
+            entity: entity
+          }
+        end)
+
+      %{
+        id: seg.id,
+        key: seg.key,
+        name: seg.name,
+        description: seg.description || "",
+        rules: seg.rules || [],
+        members: hydrated_members,
+        flag_keys: flags_by_segment |> Map.get(seg.key, []) |> Enum.sort(),
+        updated_at: seg.updated_at
       }
     end)
   end
@@ -768,10 +1073,17 @@ defmodule Greenlight do
 
   defp tap_broadcast(other), do: other
 
-  defp broadcast_change(flag_key) do
-    Cache.invalidate(flag_key)
+  defp tap_segment_broadcast({:ok, %Segment{key: key}} = result) do
+    broadcast_change({:segment, key})
+    result
+  end
+
+  defp tap_segment_broadcast(other), do: other
+
+  defp broadcast_change(cache_key) do
+    Cache.invalidate(cache_key)
     topic = Config.topic()
-    msg = {:greenlight_updated, flag_key}
+    msg = {:greenlight_updated, cache_key}
 
     cond do
       is_function(Config.broadcaster(), 2) ->

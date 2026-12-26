@@ -1,11 +1,12 @@
 defmodule Greenlight.Cache do
   @moduledoc """
-  Local ETS read-through cache for `Greenlight` with optional PubSub invalidation.
+  Local ETS read-through cache for `Greenlight` flags and segments, plus
+  ownership of the lock-free `Greenlight.Stats` ETS table.
   """
 
   use GenServer
 
-  alias Greenlight.Config
+  alias Greenlight.{Config, Stats}
 
   @table :greenlight_flags_cache
 
@@ -15,17 +16,17 @@ defmodule Greenlight.Cache do
 
   def topic, do: Config.topic()
 
-  def fetch(flag_key, loader) when is_binary(flag_key) and is_function(loader, 0) do
+  def fetch(cache_key, loader) when is_function(loader, 0) do
     if Config.cache_enabled?() do
       now = System.monotonic_time(:millisecond)
 
-      case lookup(flag_key, now) do
+      case lookup(cache_key, now) do
         {:hit, value} ->
           value
 
         :miss ->
           value = loader.()
-          put(flag_key, value, now + Config.cache_ttl_ms())
+          put(cache_key, value, now + Config.cache_ttl_ms())
           value
       end
     else
@@ -43,9 +44,9 @@ defmodule Greenlight.Cache do
     :ok
   end
 
-  def invalidate(flag_key) when is_binary(flag_key) do
+  def invalidate(cache_key) do
     try do
-      :ets.delete(@table, flag_key)
+      :ets.delete(@table, cache_key)
     rescue
       ArgumentError -> :ok
     end
@@ -56,6 +57,7 @@ defmodule Greenlight.Cache do
   @impl true
   def init(_opts) do
     :ets.new(@table, [:named_table, :set, :public, read_concurrency: true])
+    Stats.ensure_table()
 
     if pubsub = Config.pubsub() do
       Phoenix.PubSub.subscribe(pubsub, Config.topic())
@@ -72,10 +74,10 @@ defmodule Greenlight.Cache do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  defp lookup(flag_key, now) do
+  defp lookup(cache_key, now) do
     try do
-      case :ets.lookup(@table, flag_key) do
-        [{^flag_key, value, expires_at}] when expires_at > now -> {:hit, value}
+      case :ets.lookup(@table, cache_key) do
+        [{^cache_key, value, expires_at}] when expires_at > now -> {:hit, value}
         _ -> :miss
       end
     rescue
@@ -83,9 +85,9 @@ defmodule Greenlight.Cache do
     end
   end
 
-  defp put(flag_key, value, expires_at) do
+  defp put(cache_key, value, expires_at) do
     try do
-      :ets.insert(@table, {flag_key, value, expires_at})
+      :ets.insert(@table, {cache_key, value, expires_at})
     rescue
       ArgumentError -> :ok
     end
