@@ -24,6 +24,7 @@ defmodule Greenlight.MixProject do
   defp deps do
     [
       {:ecto_sql, "~> 3.10"},
+      {:phoenix, "~> 1.7"},
       {:phoenix_live_view, "~> 1.0"},
       {:phoenix_pubsub, "~> 2.1"},
       {:jason, "~> 1.2"}
