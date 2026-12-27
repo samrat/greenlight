@@ -1,6 +1,6 @@
 defmodule Greenlight.Override do
   @moduledoc """
-  Explicit per-entity Allow (`enabled: true`) or Deny (`enabled: false`)
+  Explicit per-entity ON (`enabled: true`) or OFF (`enabled: false`)
   override for a feature flag.
   """
 

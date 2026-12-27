@@ -21,6 +21,7 @@ defmodule Greenlight do
   alias Greenlight.{AuditLog, Cache, Config, Entity, Flag, MCPToken, Override, Segment, Stats}
 
   @test_override_dict_key :greenlight_test_overrides
+  @watched_topics_dict_key :greenlight_watched_topics
 
   def child_spec(opts) do
     Cache.child_spec(opts)
@@ -35,6 +36,138 @@ defmodule Greenlight do
   def entities, do: Config.entities()
   def rule_field_options, do: Entity.rule_field_options()
   def topic, do: Config.topic()
+  def global_topic, do: "#{topic()}:global"
+  def flag_topic(flag), do: "#{topic()}:flag:#{normalize_key(flag)}"
+
+  def entity_topic(entity_type, entity_id) do
+    "#{topic()}:entity:#{normalize_key(entity_type)}:#{entity_id}"
+  end
+
+  def entity_topic(%{__struct__: _} = record) do
+    case Entity.resolve_struct(record) do
+      {:ok, type, id, _rec} -> entity_topic(type, id)
+      :error -> nil
+    end
+  end
+
+  def entity_topic(_), do: nil
+
+  @doc """
+  Idempotently watches scoped Greenlight PubSub topics for a LiveView `socket`
+  (or any process via `watch/1`).
+
+  Automatically checks `Phoenix.LiveView.connected?(socket)`, ignores `nil`
+  entities, diffs against previously watched topics in the calling process,
+  unsubscribes removed topics, subscribes newly added ones, and returns `socket`
+  so it can be piped cleanly in `mount/3` and `handle_event/3`:
+
+      socket
+      |> assign(rider: rider, company: company, city: city)
+      |> Greenlight.watch([rider, company, city])
+  """
+  def watch(%Phoenix.LiveView.Socket{} = socket, target) do
+    if Phoenix.LiveView.connected?(socket) do
+      watch(target)
+    end
+
+    socket
+  end
+
+  def watch(target \\ :all) do
+    case Config.pubsub() do
+      nil ->
+        :ok
+
+      pubsub ->
+        desired = target |> resolve_subscription_topics() |> MapSet.new()
+        current = Process.get(@watched_topics_dict_key, MapSet.new())
+
+        current
+        |> MapSet.difference(desired)
+        |> Enum.each(&Phoenix.PubSub.unsubscribe(pubsub, &1))
+
+        desired
+        |> MapSet.difference(current)
+        |> Enum.each(&Phoenix.PubSub.subscribe(pubsub, &1))
+
+        Process.put(@watched_topics_dict_key, desired)
+        :ok
+    end
+  end
+
+  @doc """
+  Unsubscribes the calling process from all topics previously registered via `watch/1-2`.
+  """
+  def unwatch(%Phoenix.LiveView.Socket{} = socket) do
+    if Phoenix.LiveView.connected?(socket) do
+      unwatch()
+    end
+
+    socket
+  end
+
+  def unwatch do
+    case Config.pubsub() do
+      nil ->
+        Process.delete(@watched_topics_dict_key)
+        :ok
+
+      pubsub ->
+        @watched_topics_dict_key
+        |> Process.delete()
+        |> case do
+          %MapSet{} = topics -> Enum.each(topics, &Phoenix.PubSub.unsubscribe(pubsub, &1))
+          _ -> :ok
+        end
+
+        :ok
+    end
+  end
+
+  @doc """
+  Subscribes the calling process to scoped Greenlight PubSub updates so a
+  LiveView only wakes up for changes relevant to its entities (or specific flags),
+  rather than every override made for unrelated users.
+
+  Accepts:
+    * a list of Ecto entity structs (e.g. `[rider, company, city]`) or context
+      keyword options (`rider: rider, city_id: city.id`) — subscribes to
+      `global_topic/0` plus `entity_topic/2` for each present entity
+    * `[flags: [:new_editor, :surge_pricing]]` — subscribes to `flag_topic/1`
+      for each listed flag
+    * `:all` — subscribes to the global `topic/0` (dashboard / cache use)
+  """
+  def subscribe(target \\ :all) do
+    case Config.pubsub() do
+      nil ->
+        :ok
+
+      pubsub ->
+        target
+        |> resolve_subscription_topics()
+        |> Enum.each(&Phoenix.PubSub.subscribe(pubsub, &1))
+
+        :ok
+    end
+  end
+
+  @doc """
+  Unsubscribes the calling process from the topics subscribed by `subscribe/1`.
+  """
+  def unsubscribe(target \\ :all) do
+    case Config.pubsub() do
+      nil ->
+        :ok
+
+      pubsub ->
+        target
+        |> resolve_subscription_topics()
+        |> Enum.each(&Phoenix.PubSub.unsubscribe(pubsub, &1))
+
+        :ok
+    end
+  end
+
   def pubsub, do: Config.pubsub()
 
   def stats(flag), do: Stats.get(normalize_key(flag))
@@ -43,14 +176,14 @@ defmodule Greenlight do
 
   def reset_stats(:all) do
     Stats.reset(:all)
-    broadcast_change(:all)
+    broadcast_change(:all, scope: :dashboard)
     :ok
   end
 
   def reset_stats(flag) do
     key = normalize_key(flag)
     Stats.reset(key)
-    broadcast_change(key)
+    broadcast_change(key, scope: :dashboard)
     :ok
   end
 
@@ -325,7 +458,7 @@ defmodule Greenlight do
       |> case do
         {:ok, override} ->
           after_state = capture_flag_snapshot(record.key)
-          verb = if enabled, do: "Allow", else: "Deny"
+          verb = if enabled, do: "ON", else: "OFF"
           payload_suffix = if not is_nil(override.payload), do: " (+ payload)", else: ""
 
           summary =
@@ -339,7 +472,7 @@ defmodule Greenlight do
             Keyword.merge([actor: actor, summary: summary], opts)
           )
 
-          broadcast_change(record.key)
+          broadcast_change(record.key, scope: {:entity, entity_type_str, entity_id_str})
           {:ok, override}
 
         {:error, cs} ->
@@ -385,7 +518,7 @@ defmodule Greenlight do
           )
         end
 
-        broadcast_change(key)
+        broadcast_change(key, scope: {:entity, entity_type_str, entity_id_str})
         {:ok, count}
     end
   end
@@ -494,7 +627,7 @@ defmodule Greenlight do
         |> repo.insert(on_conflict: :nothing, conflict_target: :key)
         |> case do
           {:ok, %Flag{id: id} = inserted} when not is_nil(id) ->
-            broadcast_change(key)
+            broadcast_change(key, scope: :dashboard)
             {:ok, inserted}
 
           {:ok, _} ->
@@ -775,12 +908,18 @@ defmodule Greenlight do
         {:error, :not_found}
 
       %Segment{} = seg ->
+        type_str = normalize_key(entity_type)
+        id_str = to_string(entity_id)
+
         entry = %{
-          "entity_type" => normalize_key(entity_type),
-          "entity_id" => to_string(entity_id)
+          "entity_type" => type_str,
+          "entity_id" => id_str
         }
 
-        update_segment(seg, %{members: (seg.members || []) ++ [entry]})
+        seg
+        |> Segment.changeset(%{members: (seg.members || []) ++ [entry]})
+        |> Config.repo().update()
+        |> tap_segment_broadcast(scope: {:entity, type_str, id_str})
     end
   end
 
@@ -798,7 +937,10 @@ defmodule Greenlight do
             m["entity_type"] == type_str and m["entity_id"] == id_str
           end)
 
-        update_segment(seg, %{members: remaining})
+        seg
+        |> Segment.changeset(%{members: remaining})
+        |> Config.repo().update()
+        |> tap_segment_broadcast(scope: {:entity, type_str, id_str})
     end
   end
 
@@ -2099,31 +2241,98 @@ defmodule Greenlight do
 
   defp tap_broadcast(other), do: other
 
-  defp tap_segment_broadcast({:ok, %Segment{key: key}} = result) do
-    broadcast_change({:segment, key})
+  defp tap_segment_broadcast(result, opts \\ [])
+
+  defp tap_segment_broadcast({:ok, %Segment{key: key}} = result, opts) do
+    broadcast_change({:segment, key}, opts)
     result
   end
 
-  defp tap_segment_broadcast(other), do: other
+  defp tap_segment_broadcast(other, _opts), do: other
 
-  defp broadcast_change(cache_key) do
+  defp resolve_subscription_topics(:all), do: [topic()]
+
+  defp resolve_subscription_topics(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) and Keyword.has_key?(opts, :flags) do
+      flag_topics =
+        opts
+        |> Keyword.get(:flags, [])
+        |> Enum.map(&flag_topic/1)
+
+      rest = Keyword.delete(opts, :flags)
+
+      entity_topics =
+        if rest == [] do
+          []
+        else
+          ctx = normalize_context(rest)
+
+          [global_topic() | Enum.map(ctx.ids, fn {type, id} -> entity_topic(type, id) end)]
+        end
+
+      Enum.uniq(flag_topics ++ entity_topics)
+    else
+      ctx = normalize_context(opts)
+
+      [global_topic() | Enum.map(ctx.ids, fn {type, id} -> entity_topic(type, id) end)]
+      |> Enum.uniq()
+    end
+  end
+
+  defp resolve_subscription_topics(%{__struct__: _} = record) do
+    case entity_topic(record) do
+      nil -> [global_topic()]
+      et -> [global_topic(), et]
+    end
+  end
+
+  defp resolve_subscription_topics(_), do: [global_topic()]
+
+  defp broadcast_change(cache_key, opts \\ []) do
     Cache.invalidate(cache_key)
     maybe_pg_notify(cache_key)
-    topic = Config.topic()
     msg = {:greenlight_updated, cache_key}
 
+    scope =
+      if cache_key == :mcp_tokens do
+        :dashboard
+      else
+        Keyword.get(opts, :scope, :global)
+      end
+
+    topics =
+      [topic()] ++
+        case scope do
+          :dashboard ->
+            []
+
+          {:entity, entity_type, entity_id} ->
+            base = [entity_topic(entity_type, entity_id)]
+            if is_binary(cache_key), do: [flag_topic(cache_key) | base], else: base
+
+          :global ->
+            base = [global_topic()]
+            if is_binary(cache_key), do: [flag_topic(cache_key) | base], else: base
+        end
+
+    Enum.each(Enum.uniq(topics), fn t ->
+      publish_message(t, msg)
+    end)
+
+    :ok
+  end
+
+  defp publish_message(topic_name, msg) do
     cond do
       is_function(Config.broadcaster(), 2) ->
-        Config.broadcaster().(topic, msg)
+        Config.broadcaster().(topic_name, msg)
 
       pubsub = Config.pubsub() ->
-        Phoenix.PubSub.broadcast(pubsub, topic, msg)
+        Phoenix.PubSub.broadcast(pubsub, topic_name, msg)
 
       true ->
         :ok
     end
-
-    :ok
   end
 
   defp maybe_pg_notify(cache_key) do

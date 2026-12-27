@@ -4,7 +4,7 @@ defmodule Greenlight.Web.DashboardLive do
 
   Includes:
     * **Flags view** — Global switch, Live Eval Telemetry + stale-flag health,
-      searchable entity Allow/Deny overrides, reusable Segments attach/detach,
+      searchable entity ON/OFF overrides, reusable Segments attach/detach,
       runtime targeting rules, percentage rollout, and a live evaluation simulator.
     * **Segments view** — Create and manage reusable cohorts combining hand-picked
       entity members and attribute rules.
@@ -1002,7 +1002,7 @@ defmodule Greenlight.Web.DashboardLive do
            actor: actor
          ) do
       {:ok, _} ->
-        action = if enabled, do: "Allowed", else: "Denied"
+        action = if enabled, do: "Enabled", else: "Disabled"
 
         {:noreply,
          socket
@@ -1310,12 +1310,13 @@ defmodule Greenlight.Web.DashboardLive do
         #gl-root .gl-btn-deny:hover { background: rgba(239, 68, 68, 0.22); }
         #gl-root .gl-btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
         #gl-root .gl-seg {
-          display: inline-flex; background: var(--gl-subtle);
+          display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--gl-subtle);
           border: 1px solid var(--gl-border); border-radius: 8px; padding: 2px; gap: 2px;
         }
         #gl-root .gl-seg button {
           border: none; background: transparent; color: var(--gl-muted);
-          padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+          padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+          cursor: pointer; white-space: nowrap;
         }
         #gl-root .gl-seg button.is-active {
           background: var(--gl-card); color: var(--gl-text); box-shadow: var(--gl-shadow);
@@ -1424,6 +1425,31 @@ defmodule Greenlight.Web.DashboardLive do
           margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gl-border);
           display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
           font-size: 12px; color: var(--gl-muted);
+        }
+        #gl-root .gl-eval-meter {
+          display: inline-flex; align-items: center; gap: 7px;
+          font-variant-numeric: tabular-nums;
+        }
+        #gl-root .gl-eval-count {
+          color: var(--gl-text); font-weight: 600;
+        }
+        #gl-root .gl-eval-track {
+          position: relative; display: inline-flex; width: 72px; height: 6px;
+          border-radius: 9999px; background: var(--gl-border); overflow: hidden;
+          flex-shrink: 0;
+        }
+        #gl-root .gl-eval-track-sm {
+          width: 28px; height: 4px; vertical-align: middle; margin: 0 3px 1px 2px;
+        }
+        #gl-root .gl-eval-fill {
+          height: 100%; border-radius: 9999px; background: var(--gl-accent);
+          transition: width 0.25s ease;
+        }
+        #gl-root .gl-eval-pct {
+          font-weight: 600; color: var(--gl-accent-text);
+        }
+        #gl-root .gl-eval-pct.is-zero {
+          color: var(--gl-muted); font-weight: 500;
         }
         #gl-root .gl-bar {
           height: 5px; border-radius: 9999px; background: var(--gl-subtle); overflow: hidden; margin-top: 4px;
@@ -1793,7 +1819,17 @@ defmodule Greenlight.Web.DashboardLive do
                       <% end %>
                       ·
                       <%= if flag.stats.total > 0 do %>
-                        <%= flag.stats.total %> evals (<%= flag.stats.true_pct %>% true)
+                        <span
+                          class="gl-eval-meter"
+                          style="gap: 4px;"
+                          title={"#{flag.stats.true_count} true · #{flag.stats.false_count} false"}
+                        >
+                          <span><%= flag.stats.total %> evals</span>
+                          <span class="gl-eval-track gl-eval-track-sm">
+                            <span class="gl-eval-fill" style={"width: #{flag.stats.true_pct}%"}></span>
+                          </span>
+                          <span><%= flag.stats.true_pct %>%</span>
+                        </span>
                       <% else %>
                         0 evals
                       <% end %>
@@ -1888,17 +1924,33 @@ defmodule Greenlight.Web.DashboardLive do
 
                     <%!-- Quiet Single-Line Telemetry Strip --%>
                     <div id="flag-stats-strip" class="gl-stats-inline">
-                      <div class="gl-flex">
+                      <div class="gl-flex" style="gap: 10px;">
                         <% {health_label, health_class} = health_badge(@selected_flag.health) %>
                         <span id="flag-health-badge" class={"gl-badge #{health_class}"}>
                           <%= health_label %>
                         </span>
-                        <span class="gl-mono"><%= @selected_flag.stats.total %> evals</span>
                         <%= if @selected_flag.stats.total > 0 do %>
-                          <span>·</span>
-                          <span class="gl-mono"><%= @selected_flag.stats.true_pct %>% true</span>
+                          <span
+                            class="gl-eval-meter"
+                            title={"#{@selected_flag.stats.true_count} true · #{@selected_flag.stats.false_count} false"}
+                          >
+                            <span class="gl-mono gl-eval-count"><%= @selected_flag.stats.total %></span>
+                            <span>evals</span>
+                            <span class="gl-eval-track" aria-hidden="true">
+                              <span
+                                class="gl-eval-fill"
+                                style={"width: #{@selected_flag.stats.true_pct}%"}
+                              >
+                              </span>
+                            </span>
+                            <span class={"gl-mono gl-eval-pct #{if @selected_flag.stats.true_pct == 0, do: "is-zero", else: ""}"}>
+                              <%= @selected_flag.stats.true_pct %>% true
+                            </span>
+                          </span>
                           <span>·</span>
                           <span>last <%= format_relative_time(@selected_flag.stats.last_evaluated_at) %></span>
+                        <% else %>
+                          <span class="gl-mono">0 evals</span>
                         <% end %>
                       </div>
 
@@ -1991,19 +2043,12 @@ defmodule Greenlight.Web.DashboardLive do
                         <h3 class="gl-card-title"><%= overrides_heading(@entities) %></h3>
 
                         <%= if @entities != [] do %>
-                          <div class="gl-seg">
-                            <%= for entity <- @entities do %>
-                              <button
-                                type="button"
-                                id={"override-type-#{entity.type}"}
-                                phx-click="set-override-entity-type"
-                                phx-value-type={entity.type}
-                                class={if @override_entity_type == entity.type, do: "is-active", else: ""}
-                              >
-                                <%= entity.title %>
-                              </button>
-                            <% end %>
-                          </div>
+                          <.entity_type_picker
+                            entities={@entities}
+                            selected={@override_entity_type}
+                            event="set-override-entity-type"
+                            id_prefix="override-type"
+                          />
                         <% end %>
                       </div>
 
@@ -2046,7 +2091,7 @@ defmodule Greenlight.Web.DashboardLive do
                                   <% end %>
                                   <%= if existing do %>
                                     <span class={"gl-badge #{if existing.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
-                                      <%= if existing.enabled, do: "Allowed", else: "Denied" %>
+                                      <%= if existing.enabled, do: "ON", else: "OFF" %>
                                     </span>
                                   <% end %>
                                 </div>
@@ -2061,7 +2106,7 @@ defmodule Greenlight.Web.DashboardLive do
                                     phx-value-enabled="true"
                                     class="gl-btn gl-btn-sm gl-btn-allow"
                                   >
-                                    Allow
+                                    Enable
                                   </button>
                                   <button
                                     type="button"
@@ -2072,7 +2117,7 @@ defmodule Greenlight.Web.DashboardLive do
                                     phx-value-enabled="false"
                                     class="gl-btn gl-btn-sm gl-btn-deny"
                                   >
-                                    Deny
+                                    Disable
                                   </button>
                                 </div>
                               </div>
@@ -2095,8 +2140,8 @@ defmodule Greenlight.Web.DashboardLive do
                           <input type="text" name="entity_type" placeholder="type (e.g. user)" required class="gl-input gl-mono" />
                           <input type="text" name="entity_id" placeholder="entity ID" required class="gl-input gl-mono" />
                           <select name="enabled" class="gl-select">
-                            <option value="true">Allow</option>
-                            <option value="false">Deny</option>
+                            <option value="true">ON</option>
+                            <option value="false">OFF</option>
                           </select>
                           <button type="submit" class="gl-btn gl-btn-primary">Set</button>
                         </form>
@@ -2104,7 +2149,7 @@ defmodule Greenlight.Web.DashboardLive do
 
                       <%= if @selected_flag.overrides == [] do %>
                         <div class="gl-muted" style="font-size: 12px;">
-                          No overrides yet — type above to allow or deny specific targets.
+                          No overrides yet — search above to force this flag ON or OFF for specific targets.
                         </div>
                       <% else %>
                         <div id="active-overrides-list" class="gl-list">
@@ -2113,7 +2158,7 @@ defmodule Greenlight.Web.DashboardLive do
                               <div>
                                 <div class="gl-flex">
                                   <span class={"gl-badge #{if o.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
-                                    <%= if o.enabled, do: "ALLOW", else: "DENY" %>
+                                    <%= if o.enabled, do: "ON", else: "OFF" %>
                                   </span>
                                   <strong><%= o.entity.label %></strong>
                                   <span class="gl-badge"><%= o.entity_type %></span>
@@ -2141,7 +2186,7 @@ defmodule Greenlight.Web.DashboardLive do
                                   phx-value-enabled={if o.enabled, do: "false", else: "true"}
                                   class="gl-btn gl-btn-sm"
                                 >
-                                  Switch to <%= if o.enabled, do: "Deny", else: "Allow" %>
+                                  Switch to <%= if o.enabled, do: "OFF", else: "ON" %>
                                 </button>
                                 <button
                                   type="button"
@@ -2378,7 +2423,7 @@ defmodule Greenlight.Web.DashboardLive do
                       <div id="override-payloads-card" class="gl-card">
                         <h3 class="gl-card-title">Per-Entity Payload Overrides</h3>
                         <div class="gl-muted" style="margin-bottom: 12px;">
-                          Optional JSON payload for specific Allowed targets (takes precedence over the default payload).
+                          Optional JSON payload for targets forced ON (takes precedence over the default payload).
                         </div>
 
                         <div class="gl-stack">
@@ -2639,19 +2684,12 @@ defmodule Greenlight.Web.DashboardLive do
                       </div>
 
                       <%= if @entities != [] do %>
-                        <div class="gl-seg">
-                          <%= for entity <- @entities do %>
-                            <button
-                              type="button"
-                              id={"seg-type-#{entity.type}"}
-                              phx-click="set-seg-entity-type"
-                              phx-value-type={entity.type}
-                              class={if @seg_entity_type == entity.type, do: "is-active", else: ""}
-                            >
-                              <%= entity.title %>
-                            </button>
-                          <% end %>
-                        </div>
+                        <.entity_type_picker
+                          entities={@entities}
+                          selected={@seg_entity_type}
+                          event="set-seg-entity-type"
+                          id_prefix="seg-type"
+                        />
                       <% end %>
                     </div>
 
@@ -2821,20 +2859,13 @@ defmodule Greenlight.Web.DashboardLive do
         <%= if @view_mode == "entity" and @entities != [] do %>
           <div id="entity-lookup-view" class="gl-grid">
             <aside class="gl-stack">
-              <div class="gl-seg" style="width: 100%;">
-                <%= for entity <- @entities do %>
-                  <button
-                    type="button"
-                    id={"lookup-type-#{entity.type}"}
-                    phx-click="set-lookup-entity-type"
-                    phx-value-type={entity.type}
-                    style="flex: 1;"
-                    class={if @lookup_entity_type == entity.type, do: "is-active", else: ""}
-                  >
-                    <%= entity.title %>
-                  </button>
-                <% end %>
-              </div>
+              <.entity_type_picker
+                entities={@entities}
+                selected={@lookup_entity_type}
+                event="set-lookup-entity-type"
+                id_prefix="lookup-type"
+                full_width={true}
+              />
 
               <form phx-change="search-lookup-entities">
                 <input
@@ -2946,7 +2977,7 @@ defmodule Greenlight.Web.DashboardLive do
                             phx-value-enabled="true"
                             class={if row.override && row.override.enabled, do: "is-allow", else: ""}
                           >
-                            Allow
+                            ON
                           </button>
                           <button
                             type="button"
@@ -2969,7 +3000,7 @@ defmodule Greenlight.Web.DashboardLive do
                             phx-value-enabled="false"
                             class={if row.override && not row.override.enabled, do: "is-deny", else: ""}
                           >
-                            Deny
+                            OFF
                           </button>
                         </div>
                       </div>
@@ -3602,6 +3633,53 @@ defmodule Greenlight.Web.DashboardLive do
 
   defp valid_entity_type?(entities, type) do
     Enum.any?(entities, &(&1.type == type))
+  end
+
+  attr :entities, :list, required: true
+  attr :selected, :string, required: true
+  attr :event, :string, required: true
+  attr :id_prefix, :string, required: true
+  attr :full_width, :boolean, default: false
+
+  defp entity_type_picker(assigns) do
+    ~H"""
+    <%= if length(@entities) <= 3 do %>
+      <div class="gl-seg" style={if @full_width, do: "width: 100%;", else: ""}>
+        <%= for entity <- @entities do %>
+          <button
+            type="button"
+            id={"#{@id_prefix}-#{entity.type}"}
+            phx-click={@event}
+            phx-value-type={entity.type}
+            style={if @full_width, do: "flex: 1;", else: ""}
+            class={if @selected == entity.type, do: "is-active", else: ""}
+          >
+            <%= entity.title %>
+          </button>
+        <% end %>
+      </div>
+    <% else %>
+      <form
+        id={"#{@id_prefix}-form"}
+        phx-change={@event}
+        style={if @full_width, do: "width: 100%;", else: ""}
+      >
+        <select
+          id={"#{@id_prefix}-select"}
+          name="type"
+          aria-label="Entity type"
+          class="gl-select"
+          style={if @full_width, do: "width: 100%;", else: "min-width: 150px;"}
+        >
+          <%= for entity <- @entities do %>
+            <option value={entity.type} selected={@selected == entity.type}>
+              <%= entity.title %>
+            </option>
+          <% end %>
+        </select>
+      </form>
+    <% end %>
+    """
   end
 
   defp entity_tab_label([]), do: "By Entity"

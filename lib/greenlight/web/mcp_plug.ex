@@ -14,7 +14,7 @@ defmodule Greenlight.Web.MCPPlug do
   ## Permission Tiers
 
     * `:read` (default) — Read-only inspection, evaluation debugging, entity search, and AST audit.
-    * `:write` — Per-entity Allow/Deny overrides and segment membership changes.
+    * `:write` — Per-entity ON/OFF overrides and segment membership changes.
     * `:admin` — Global toggles, creating flags, payloads, attaching segments, rules, rollouts, and rollbacks.
   """
 
@@ -1017,7 +1017,7 @@ defmodule Greenlight.Web.MCPPlug do
         name: "set_override",
         tier: :write,
         description:
-          "Set an explicit Allow (true) or Deny (false) override on a flag for a specific entity, with optional JSON payload.",
+          "Set an explicit ON (true) or OFF (false) override on a flag for a specific entity, with optional JSON payload.",
         inputSchema: %{
           type: "object",
           properties: %{
