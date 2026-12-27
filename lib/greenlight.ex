@@ -1411,7 +1411,7 @@ defmodule Greenlight do
     db_flags =
       from(f in Flag,
         order_by: [asc: f.key],
-        preload: [overrides: ^from(o in Override, order_by: [desc: o.updated_at])]
+        preload: [overrides: ^from(o in Override, order_by: [asc: o.inserted_at, asc: o.id])]
       )
       |> Config.repo().all()
 
@@ -1444,7 +1444,7 @@ defmodule Greenlight do
 
     case from(f in Flag,
            where: f.key == ^key,
-           preload: [overrides: ^from(o in Override, order_by: [desc: o.updated_at])]
+           preload: [overrides: ^from(o in Override, order_by: [asc: o.inserted_at, asc: o.id])]
          )
          |> Config.repo().one() do
       %Flag{} = record ->
@@ -1971,10 +1971,12 @@ defmodule Greenlight do
 
     known_by_key = Config.known_flags_by_key()
     local_deltas = Stats.all_local_deltas()
+    entity_order = Config.entity_types() |> Enum.with_index() |> Map.new()
 
     Enum.map(flags, fn flag ->
       hydrated_overrides =
-        Enum.map(flag.overrides || [], fn o ->
+        (flag.overrides || [])
+        |> Enum.map(fn o ->
           entity =
             summaries_by_type
             |> Map.get(o.entity_type, %{})
@@ -1991,6 +1993,14 @@ defmodule Greenlight do
             updated_at: o.updated_at,
             updated_by: o.updated_by,
             entity: entity
+          }
+        end)
+        |> Enum.sort_by(fn o ->
+          {
+            Map.get(entity_order, o.entity_type, 999),
+            o.entity_type,
+            String.downcase(o.entity.label || ""),
+            o.entity_id
           }
         end)
 

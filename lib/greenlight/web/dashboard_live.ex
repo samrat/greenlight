@@ -294,6 +294,13 @@ defmodule Greenlight.Web.DashboardLive do
     {:noreply, reload_all(socket)}
   end
 
+  def handle_info({:clear_notice, ref}, socket) do
+    case socket.assigns[:notice] do
+      %{ref: ^ref} -> {:noreply, assign(socket, :notice, nil)}
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_info(_msg, socket), do: {:noreply, socket}
 
   # ---------------------------------------------------------------------------
@@ -1368,14 +1375,19 @@ defmodule Greenlight.Web.DashboardLive do
         #gl-root .gl-list-btn:hover { background: var(--gl-subtle); }
         #gl-root .gl-list-btn.is-active { background: var(--gl-accent-soft); font-weight: 600; }
         #gl-root .gl-notice {
-          border-radius: 10px; padding: 9px 14px; margin-bottom: 16px;
-          display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 500;
+          position: fixed; right: 20px; bottom: 20px; z-index: 50;
+          max-width: min(420px, calc(100vw - 40px));
+          border-radius: 10px; padding: 9px 13px;
+          background: var(--gl-card);
+          box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+          display: flex; align-items: center; justify-content: space-between; gap: 12px;
+          font-size: 12.5px; font-weight: 500;
         }
         #gl-root .gl-notice-success {
-          background: var(--gl-accent-soft); color: var(--gl-accent-text); border: 1px solid rgba(16, 185, 129, 0.3);
+          color: var(--gl-accent-text); border: 1px solid rgba(16, 185, 129, 0.45);
         }
         #gl-root .gl-notice-danger {
-          background: var(--gl-danger-soft); color: var(--gl-danger-text); border: 1px solid rgba(239, 68, 68, 0.3);
+          color: var(--gl-danger-text); border: 1px solid rgba(239, 68, 68, 0.45);
         }
         #gl-root .gl-empty {
           border: 1px dashed var(--gl-border-strong); border-radius: 9px;
@@ -3604,7 +3616,13 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   defp set_notice(socket, kind, message) do
-    assign(socket, :notice, %{kind: kind, message: message})
+    ref = make_ref()
+
+    if kind == :success and connected?(socket) do
+      Process.send_after(self(), {:clear_notice, ref}, 3_000)
+    end
+
+    assign(socket, :notice, %{kind: kind, message: message, ref: ref})
   end
 
   defp current_actor_label(socket) do

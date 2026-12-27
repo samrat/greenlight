@@ -78,6 +78,21 @@ defmodule Hopin.RidesFlagsTest do
     # Without a company (personal ride) -> falls through to City Allow
     assert {true, {:override, "city"}} =
              Greenlight.evaluate(:autonomous_rides, [david, sf])
+
+    # Override list order is stable (precedence + label) and does not jump when toggled
+    before_order =
+      Greenlight.get_flag(:autonomous_rides).overrides
+      |> Enum.map(&{&1.entity_type, &1.entity_id})
+
+    assert before_order == [{"rider", alice.id}, {"company", acme.id}, {"city", sf.id}]
+
+    {:ok, _} = Greenlight.set_override(:autonomous_rides, :city, sf.id, false)
+
+    after_order =
+      Greenlight.get_flag(:autonomous_rides).overrides
+      |> Enum.map(&{&1.entity_type, &1.entity_id})
+
+    assert after_order == before_order
   end
 
   test "scoped Greenlight.watch/1 diffs topics and only delivers relevant updates", %{
