@@ -64,33 +64,61 @@ defmodule Greenlight.Config do
 
   @doc """
   Returns registered flag definitions normalized into maps.
-  Accepts `key: "description"`, `key: [description: "...", default: false]`, or `:key`.
+
+  `:flags` in `:greenlight` config may be:
+    * a module implementing `flags/0` (see `Greenlight.Flags`) — recommended so
+      Phoenix code reloading picks up flag changes without restarting the server
+    * a `{module, function, args}` MFA tuple or 0-arity function returning a list
+    * a list of `key: "description"`, `key: [description: "...", default: false]`, or `:key`
   """
   def known_flags do
     Application.get_env(:greenlight, :flags, [])
-    |> Enum.map(fn
-      {key, desc} when is_binary(desc) ->
-        %{key: normalize_key(key), description: desc, default: false, payload: nil}
+    |> resolve_raw_flags()
+    |> Enum.map(&normalize_flag/1)
+  end
 
-      {key, opts} when is_list(opts) ->
-        %{
-          key: normalize_key(key),
-          description: Keyword.get(opts, :description, ""),
-          default: Keyword.get(opts, :default, false),
-          payload: Keyword.get(opts, :payload, nil)
-        }
+  defp resolve_raw_flags(nil), do: []
+  defp resolve_raw_flags(list) when is_list(list), do: list
+  defp resolve_raw_flags(fun) when is_function(fun, 0), do: fun.()
 
-      {key, %{} = opts} ->
-        %{
-          key: normalize_key(key),
-          description: Map.get(opts, :description, ""),
-          default: Map.get(opts, :default, false),
-          payload: Map.get(opts, :payload, nil)
-        }
+  defp resolve_raw_flags({mod, fun, args})
+       when is_atom(mod) and is_atom(fun) and is_list(args) do
+    apply(mod, fun, args)
+  end
 
-      key when is_atom(key) or is_binary(key) ->
-        %{key: normalize_key(key), description: "", default: false, payload: nil}
-    end)
+  defp resolve_raw_flags(mod) when is_atom(mod) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :flags, 0) do
+      mod.flags()
+    else
+      raise ArgumentError,
+            "Greenlight :flags module #{inspect(mod)} must be loaded and export flags/0"
+    end
+  end
+
+  defp normalize_flag({key, desc}) when is_binary(desc) do
+    %{key: normalize_key(key), description: desc, default: false, payload: nil}
+  end
+
+  defp normalize_flag({key, opts}) when is_list(opts) do
+    %{
+      key: normalize_key(key),
+      description: Keyword.get(opts, :description, ""),
+      default: Keyword.get(opts, :default, false),
+      payload: Keyword.get(opts, :payload, nil)
+    }
+  end
+
+  defp normalize_flag({key, %{} = opts}) do
+    %{
+      key: normalize_key(key),
+      description: Map.get(opts, :description, ""),
+      default: Map.get(opts, :default, false),
+      payload: Map.get(opts, :payload, nil)
+    }
+  end
+
+  defp normalize_flag(key) when is_atom(key) or is_binary(key) do
+    %{key: normalize_key(key), description: "", default: false, payload: nil}
   end
 
   def known_flags_by_key do

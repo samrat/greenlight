@@ -10,13 +10,26 @@ Self-hosted feature flags for Elixir & Phoenix backed by your existing Ecto data
 config :greenlight,
   repo: MyApp.Repo,
   pubsub: MyApp.PubSub,
-  flags: [
-    new_editor: "Enable the redesigned editor"
-  ],
+  flags: MyApp.FeatureFlags,
   entities: [
     user: MyApp.Accounts.User,
     team: MyApp.Teams.Team
   ]
+```
+
+Define your flags in a regular Elixir module so Phoenix hot-reloads new flags without restarting the server (inline lists in `flags: [...]` are also supported):
+
+```elixir
+defmodule MyApp.FeatureFlags do
+  @behaviour Greenlight.Flags
+
+  @impl true
+  def flags do
+    [
+      new_editor: "Enable the redesigned editor"
+    ]
+  end
+end
 ```
 
 2. Add `Greenlight` to your supervision tree in `application.ex`:

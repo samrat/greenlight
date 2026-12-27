@@ -69,7 +69,8 @@ defmodule Greenlight.Web.DashboardLive do
     title = Map.get(session, "greenlight_title", "Greenlight")
     back_link = Map.get(session, "greenlight_back_link")
     actor_resolver = Map.get(session, "greenlight_actor")
-    mcp_tokens = Greenlight.list_mcp_tokens()
+    mcp_enabled = Map.get(session, "greenlight_mcp_enabled", true)
+    mcp_tokens = if mcp_enabled, do: Greenlight.list_mcp_tokens(), else: []
 
     socket =
       socket
@@ -77,6 +78,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:title, title)
       |> assign(:back_link, back_link)
       |> assign(:actor_resolver, actor_resolver)
+      |> assign(:mcp_enabled, mcp_enabled)
       |> assign(:base_path, nil)
       |> assign(:entities, entities)
       |> assign(:view_mode, "flags")
@@ -182,7 +184,7 @@ defmodule Greenlight.Web.DashboardLive do
     {:noreply, socket}
   end
 
-  defp maybe_open_approval_modal(socket, %{"approve" => req_id})
+  defp maybe_open_approval_modal(%{assigns: %{mcp_enabled: true}} = socket, %{"approve" => req_id})
        when is_binary(req_id) and req_id != "" do
     socket
     |> assign(:mcp_modal_open, true)
@@ -325,6 +327,11 @@ defmodule Greenlight.Web.DashboardLive do
   # ---------------------------------------------------------------------------
   # MCP Agent Leases Modal
   # ---------------------------------------------------------------------------
+
+  def handle_event(event, _params, %{assigns: %{mcp_enabled: false}} = socket)
+      when event in ["open-mcp-modal", "mint-mcp-token", "approve-mcp-token", "revoke-mcp-token"] do
+    {:noreply, socket}
+  end
 
   def handle_event("open-mcp-modal", _params, socket) do
     default_scope = socket.assigns.selected_key || "all"
@@ -1550,19 +1557,21 @@ defmodule Greenlight.Web.DashboardLive do
               <kbd class="gl-kbd">/</kbd>
             </button>
 
-            <% pending_mcp_count = Enum.count(@mcp_tokens, &(&1.status == :pending)) %>
-            <button
-              type="button"
-              id="open-mcp-btn"
-              phx-click="open-mcp-modal"
-              class="gl-btn"
-              title="Mint time-bounded, flag-scoped MCP agent leases or approve pending elevation requests"
-            >
-              <span>MCP Leases</span>
-              <%= if pending_mcp_count > 0 do %>
-                <span id="mcp-pending-badge" class="gl-badge gl-badge-warn"><%= pending_mcp_count %></span>
-              <% end %>
-            </button>
+            <%= if @mcp_enabled do %>
+              <% pending_mcp_count = Enum.count(@mcp_tokens, &(&1.status == :pending)) %>
+              <button
+                type="button"
+                id="open-mcp-btn"
+                phx-click="open-mcp-modal"
+                class="gl-btn"
+                title="Mint time-bounded, flag-scoped MCP agent leases or approve pending elevation requests"
+              >
+                <span>MCP Leases</span>
+                <%= if pending_mcp_count > 0 do %>
+                  <span id="mcp-pending-badge" class="gl-badge gl-badge-warn"><%= pending_mcp_count %></span>
+                <% end %>
+              </button>
+            <% end %>
 
             <div id="flags-view-switcher" class="gl-seg">
               <button

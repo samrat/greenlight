@@ -25,6 +25,7 @@ defmodule Greenlight.Web.Router do
     * `:back_link` - Optional `{label, href}` tuple rendered in the top bar
     * `:title` - Optional header title (default `"Greenlight"`)
     * `:actor` - Optional `{Module, :function}` resolver taking `socket.assigns` and returning an actor string for audit logs (defaults to `current_user.email` / `current_user.id`)
+    * `:mcp` - Whether to show MCP Leases management UI in the dashboard (default `true`)
   """
 
   defmacro greenlight_dashboard(path, opts \\ []) do
@@ -46,7 +47,7 @@ defmodule Greenlight.Web.Router do
         """
       end
 
-      session_opts = Keyword.take(opts, [:back_link, :title, :actor])
+      session_opts = Keyword.take(opts, [:back_link, :title, :actor, :mcp])
 
       Phoenix.Router.scope path, alias: false, as: false do
         Phoenix.LiveView.Router.live_session session_name,
@@ -104,7 +105,8 @@ defmodule Greenlight.Web.Router do
     %{
       "greenlight_back_link" => back_link,
       "greenlight_title" => Keyword.get(opts, :title, "Greenlight"),
-      "greenlight_actor" => actor
+      "greenlight_actor" => actor,
+      "greenlight_mcp_enabled" => Keyword.get(opts, :mcp, true)
     }
   end
 end

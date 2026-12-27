@@ -34,7 +34,7 @@ defmodule Mix.Tasks.Greenlight.Audit do
     if include_db? do
       Mix.Task.run("app.start")
     else
-      Mix.Task.run("app.config")
+      Mix.Task.run("compile")
     end
 
     report = Greenlight.Audit.run(paths: paths, include_db: include_db?)
@@ -71,12 +71,21 @@ defmodule Mix.Tasks.Greenlight.Audit do
   defp print_unregistered([]), do: :ok
 
   defp print_unregistered(unregistered) do
-    Mix.shell().info("\nUnregistered in config (#{length(unregistered)}):")
+    Mix.shell().info("\nUnregistered flags (#{length(unregistered)}):")
+    hint = flag_registry_hint()
 
     Enum.each(unregistered, fn item ->
       locs = Enum.map_join(item.locations, ", ", &"#{&1.file}:#{&1.line}")
-      Mix.shell().info("  ! :#{item.key} — add to `config :greenlight, flags:` (#{locs})")
+      Mix.shell().info("  ! :#{item.key} — add to #{hint} (#{locs})")
     end)
+  end
+
+  defp flag_registry_hint do
+    case Application.get_env(:greenlight, :flags) do
+      mod when is_atom(mod) and not is_nil(mod) -> "`#{inspect(mod)}.flags/0`"
+      {mod, fun, args} when is_atom(mod) and is_atom(fun) and is_list(args) -> "`#{inspect(mod)}.#{fun}/#{length(args)}`"
+      _ -> "`config :greenlight, flags:`"
+    end
   end
 
   defp print_stale([]), do: :ok
