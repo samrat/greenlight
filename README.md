@@ -72,3 +72,13 @@ end
 Greenlight.enabled?(:new_editor, [user, team])
 Greenlight.evaluate(:new_editor, user: user, team_id: team.id)
 ```
+
+## Example App
+
+See [`examples/hopin`](examples/hopin) for a complete, zero-Node Phoenix LiveView ride-hailing demo showcasing multi-entity overrides (`Rider` > `City`), segments, attribute rules, sticky percentage rollouts, JSON payloads, live `Greenlight.evaluate_payload/2` inspection, real-time PubSub updates, and the mounted `/admin/flags` dashboard:
+
+```bash
+cd examples/hopin
+mix setup
+mix phx.server
+```

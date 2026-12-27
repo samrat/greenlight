@@ -1,0 +1,563 @@
+body {
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  background: #f8fafc;
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+}
+
+#hopin-app {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --subtle: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --muted: #64748b;
+  --accent: #0f172a;
+  --green: #10b981;
+  --green-text: #047857;
+  --green-soft: #ecfdf5;
+  --amber-text: #b45309;
+  --amber-soft: #fffbeb;
+  min-height: 100vh;
+}
+
+#hopin-app *, #hopin-app *::before, #hopin-app *::after {
+  box-sizing: border-box;
+}
+
+#hopin-app .mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Top Bar */
+#hopin-app .topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 24px;
+}
+
+#hopin-app .topbar-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#hopin-app .brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+#hopin-app .brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: #0f172a;
+  color: #ffffff;
+  font-weight: 800;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#hopin-app .controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#hopin-app .switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 10px;
+}
+
+#hopin-app .switcher-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#hopin-app .switcher-select {
+  background: transparent;
+  color: var(--text);
+  border: none;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+
+#hopin-app .btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+#hopin-app .btn-link:hover {
+  background: var(--subtle);
+}
+
+/* Promo Strip */
+#hopin-app .promo-bar {
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 12.5px;
+  padding: 8px 24px;
+}
+
+#hopin-app .promo-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+}
+
+#hopin-app .promo-code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+/* Main Layout */
+#hopin-app .shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 24px 56px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(280px, 0.85fr);
+  gap: 28px;
+  align-items: start;
+}
+
+@media (max-width: 860px) {
+  #hopin-app .shell {
+    grid-template-columns: 1fr;
+  }
+}
+
+#hopin-app .card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px;
+}
+
+#hopin-app .stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Headings */
+#hopin-app .heading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+#hopin-app .h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+#hopin-app .muted {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Route Tabs */
+#hopin-app .route-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+#hopin-app .route-pill {
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#hopin-app .route-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+#hopin-app .route-pill.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+/* Minimal Route Summary */
+#hopin-app .route-summary {
+  background: var(--subtle);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#hopin-app .route-endpoints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+#hopin-app .route-line {
+  flex: 1;
+  height: 2px;
+  background: #cbd5e1;
+  position: relative;
+}
+
+#hopin-app .route-line.v2 {
+  background: linear-gradient(90deg, #10b981, #0ea5e9);
+}
+
+#hopin-app .eta-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#hopin-app .eta-v2-text {
+  color: #0369a1;
+  font-weight: 600;
+}
+
+/* Vehicle Rows */
+#hopin-app .tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#hopin-app .tier-row {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: 11px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+#hopin-app .tier-row:hover {
+  border-color: var(--border-strong);
+}
+
+#hopin-app .tier-row.selected {
+  border-color: #0f172a;
+  background: #f8fafc;
+}
+
+#hopin-app .tier-name {
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+#hopin-app .tier-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+#hopin-app .tier-right {
+  text-align: right;
+  flex-shrink: 0;
+}
+
+#hopin-app .price {
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+#hopin-app .strike {
+  font-size: 11.5px;
+  color: var(--muted);
+  text-decoration: line-through;
+  margin-right: 5px;
+  font-weight: 500;
+}
+
+#hopin-app .tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+#hopin-app .tag-green { background: var(--green-soft); color: var(--green-text); }
+#hopin-app .tag-amber { background: var(--amber-soft); color: var(--amber-text); }
+#hopin-app .tag-neutral { background: var(--subtle); color: var(--muted); }
+
+/* Options Strip */
+#hopin-app .options-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+#hopin-app .opt-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+#hopin-app .chip-btn {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#hopin-app .chip-btn.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+#hopin-app .step-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#hopin-app .step-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Primary CTA */
+#hopin-app .cta-btn {
+  width: 100%;
+  margin-top: 16px;
+  padding: 13px 16px;
+  border-radius: 10px;
+  border: none;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#hopin-app .cta-btn:hover {
+  background: #1e293b;
+}
+
+/* Active Trip */
+#hopin-app .trip-card {
+  background: var(--surface);
+  border: 1.5px solid #0f172a;
+  border-radius: 14px;
+  padding: 18px 20px;
+}
+
+#hopin-app .progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--subtle);
+  overflow: hidden;
+  margin: 12px 0;
+}
+
+#hopin-app .progress-fill {
+  height: 100%;
+  background: #10b981;
+  transition: width 0.4s ease;
+}
+
+#hopin-app .btn-ghost {
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Dev Debug Inspector Sidebar */
+#hopin-app .inspector {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+#hopin-app .inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+#hopin-app .inspector-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#hopin-app .debug-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+#hopin-app .inspector-toggle {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+#hopin-app .inspector-toggle:hover {
+  color: var(--text);
+}
+
+#hopin-app .flag-list {
+  display: flex;
+  flex-direction: column;
+}
+
+#hopin-app .flag-item {
+  padding: 8px 0;
+  border-top: 1px dashed var(--border);
+}
+
+#hopin-app .flag-item:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+
+#hopin-app .flag-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#hopin-app .flag-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+
+#hopin-app .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+#hopin-app .dot-on { background: #10b981; }
+#hopin-app .dot-off { background: #cbd5e1; }
+
+#hopin-app .flag-reason {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: right;
+}
+
+#hopin-app .flag-payload {
+  margin-top: 3px;
+  padding-left: 13px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
