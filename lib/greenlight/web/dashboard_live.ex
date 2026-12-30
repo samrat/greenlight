@@ -155,6 +155,8 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:payload_draft, "")
       |> assign(:payload_error, nil)
       |> assign(:audit_logs, [])
+      # Shared confirmation modal
+      |> assign(:pending_confirm, nil)
       |> sync_selected_assigns()
       |> recompute_simulation()
 
@@ -178,6 +180,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:show_new_form, false)
       |> assign(:show_new_segment_form, false)
       |> assign(:palette_open, false)
+      |> assign(:pending_confirm, nil)
       |> apply_url_params(view_mode, params)
       |> maybe_open_approval_modal(params)
 
@@ -321,6 +324,7 @@ defmodule Greenlight.Web.DashboardLive do
 
     {:noreply,
      socket
+     |> assign(:pending_confirm, nil)
      |> assign(:palette_open, true)
      |> assign(:palette_query, "")
      |> assign(:palette_results, results)
@@ -345,11 +349,16 @@ defmodule Greenlight.Web.DashboardLive do
 
     {:noreply,
      socket
+     |> assign(:pending_confirm, nil)
      |> assign(:mcp_modal_open, true)
      |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
      |> assign(:mcp_minted_token, nil)
      |> assign(:mcp_form_scope, default_scope)
      |> assign(:mcp_form_error, nil)}
+  end
+
+  def handle_event("close-mcp-modal", _params, %{assigns: %{pending_confirm: %{}}} = socket) do
+    {:noreply, socket}
   end
 
   def handle_event("close-mcp-modal", _params, socket) do
@@ -423,15 +432,17 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("revoke-mcp-token", %{"id" => id}, socket) do
-    case Greenlight.revoke_mcp_token(id) do
-      {:ok, _} ->
-        {:noreply,
-         socket
-         |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
-         |> set_notice(:success, "Revoked MCP agent lease")}
+    case Enum.find(socket.assigns.mcp_tokens, &(to_string(&1.id) == to_string(id))) do
+      nil ->
+        {:noreply, socket}
 
-      {:error, _} ->
-        {:noreply, set_notice(socket, :danger, "Could not revoke lease.")}
+      tok ->
+        {:noreply,
+         assign(socket, :pending_confirm, %{
+           action: :revoke_mcp_token,
+           id: tok.id,
+           status: tok.status
+         })}
     end
   end
 
@@ -564,17 +575,7 @@ defmodule Greenlight.Web.DashboardLive do
         {:noreply, socket}
 
       key ->
-        case Greenlight.set_payload(key, nil, actor: current_actor_label(socket)) do
-          {:ok, _} ->
-            {:noreply,
-             socket
-             |> assign(:payload_error, nil)
-             |> reload_all()
-             |> set_notice(:success, "Cleared default payload for :#{key}")}
-
-          {:error, cs} ->
-            {:noreply, assign(socket, :payload_error, format_changeset_error(cs))}
-        end
+        {:noreply, assign(socket, :pending_confirm, %{action: :clear_payload, key: key})}
     end
   end
 
@@ -622,18 +623,19 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("rollback-audit", %{"id" => id}, socket) do
-    case Greenlight.rollback_flag(id, actor: current_actor_label(socket)) do
-      {:ok, restored} ->
+    case Enum.find(socket.assigns.audit_logs, &(to_string(&1.id) == to_string(id))) do
+      nil ->
+        {:noreply, socket}
+
+      entry ->
+        rollback_diff = Greenlight.preview_rollback_diff(entry.id)
+
         {:noreply,
-         socket
-         |> reload_all()
-         |> set_notice(:success, "Rolled back :#{restored.key}")}
-
-      {:error, :no_before_state} ->
-        {:noreply, set_notice(socket, :danger, "Cannot roll back initial creation entry.")}
-
-      {:error, _} ->
-        {:noreply, set_notice(socket, :danger, "Could not roll back change.")}
+         assign(socket, :pending_confirm, %{
+           action: :rollback_audit,
+           id: entry.id,
+           diff: rollback_diff
+         })}
     end
   end
 
@@ -642,8 +644,13 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("reset-flag-stats", %{"key" => key}, socket) do
-    Greenlight.reset_stats(key)
-    {:noreply, socket |> reload_all() |> set_notice(:success, "Reset evaluation stats for :#{key}")}
+    case Enum.find(socket.assigns.flags, &(&1.key == key)) do
+      nil ->
+        {:noreply, socket}
+
+      flag ->
+        {:noreply, assign(socket, :pending_confirm, %{action: :reset_flag_stats, key: flag.key})}
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -683,16 +690,31 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("toggle-global", %{"key" => key}, socket) do
-    flag = Enum.find(socket.assigns.flags, &(&1.key == key))
-    next_val = not (flag != nil and flag.enabled)
+    case Enum.find(socket.assigns.flags, &(&1.key == key)) do
+      nil ->
+        {:noreply, socket}
 
-    case Greenlight.set_global(key, next_val, actor: current_actor_label(socket)) do
-      {:ok, _} ->
-        label = if next_val, do: "enabled globally", else: "disabled globally"
-        {:noreply, socket |> reload_all() |> set_notice(:success, ":#{key} #{label}")}
+      flag ->
+        {:noreply,
+         assign(socket, :pending_confirm, %{
+           action: :toggle_global,
+           key: flag.key,
+           next_enabled: not flag.enabled
+         })}
+    end
+  end
 
-      {:error, cs} ->
-        {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+  def handle_event("cancel-confirm", _params, socket) do
+    {:noreply, assign(socket, :pending_confirm, nil)}
+  end
+
+  def handle_event("confirm-action", _params, socket) do
+    case socket.assigns.pending_confirm do
+      nil ->
+        {:noreply, socket}
+
+      pending ->
+        execute_confirmed_action(pending, assign(socket, :pending_confirm, nil))
     end
   end
 
@@ -717,28 +739,15 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("delete-flag", %{"key" => key}, socket) do
-    if Greenlight.known_flag?(key) do
-      {:noreply, set_notice(socket, :danger, "Registered code flags cannot be deleted.")}
-    else
-      case Greenlight.delete_flag(key, actor: current_actor_label(socket)) do
-        {:ok, _} ->
-          flags = Greenlight.list_flags()
+    cond do
+      Greenlight.known_flag?(key) ->
+        {:noreply, set_notice(socket, :danger, "Registered code flags cannot be deleted.")}
 
-          next_key =
-            case flags do
-              [first | _] -> first.key
-              [] -> nil
-            end
+      Enum.any?(socket.assigns.flags, &(&1.key == key)) ->
+        {:noreply, assign(socket, :pending_confirm, %{action: :delete_flag, key: key})}
 
-          {:noreply,
-           socket
-           |> assign(:selected_key, next_key)
-           |> reload_all()
-           |> set_notice(:success, "Deleted flag :#{key}")}
-
-        {:error, _} ->
-          {:noreply, set_notice(socket, :danger, "Could not delete flag.")}
-      end
+      true ->
+        {:noreply, socket}
     end
   end
 
@@ -828,24 +837,10 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   def handle_event("delete-segment", %{"key" => key}, socket) do
-    case Greenlight.delete_segment(key) do
-      {:ok, _} ->
-        segments = Greenlight.list_segments()
-
-        next_seg =
-          case segments do
-            [first | _] -> first.key
-            [] -> nil
-          end
-
-        {:noreply,
-         socket
-         |> assign(:selected_segment_key, next_seg)
-         |> reload_all()
-         |> set_notice(:success, "Deleted segment @#{key}")}
-
-      {:error, _} ->
-        {:noreply, set_notice(socket, :danger, "Could not delete segment.")}
+    if Enum.any?(socket.assigns.segments, &(&1.key == key)) do
+      {:noreply, assign(socket, :pending_confirm, %{action: :delete_segment, key: key})}
+    else
+      {:noreply, socket}
     end
   end
 
@@ -1339,6 +1334,34 @@ defmodule Greenlight.Web.DashboardLive do
         #gl-root .gl-badge-deny { background: var(--gl-danger-soft); color: var(--gl-danger-text); }
         #gl-root .gl-badge-info { background: var(--gl-info-soft); color: var(--gl-info-text); }
         #gl-root .gl-badge-purple { background: var(--gl-purple-soft); color: var(--gl-purple-text); }
+        #gl-root .gl-diff-badge {
+          display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px;
+          padding: 2px 7px; border-radius: 6px;
+          font-size: 11px; font-weight: 500; line-height: 1.4;
+          background: var(--gl-subtle); border: 1px solid var(--gl-border); color: var(--gl-text);
+          max-width: 100%; word-break: break-word;
+        }
+        #gl-root .gl-diff-add {
+          background: var(--gl-accent-soft); border-color: rgba(16, 185, 129, 0.35); color: var(--gl-accent-text);
+        }
+        #gl-root .gl-diff-del {
+          background: var(--gl-danger-soft); border-color: rgba(239, 68, 68, 0.35); color: var(--gl-danger-text);
+        }
+        #gl-root .gl-diff-label {
+          color: var(--gl-muted); font-weight: 600;
+        }
+        #gl-root .gl-diff-old {
+          padding: 0 5px; border-radius: 4px;
+          background: var(--gl-danger-soft); color: var(--gl-danger-text);
+          text-decoration: line-through; text-decoration-color: rgba(239, 68, 68, 0.45);
+        }
+        #gl-root .gl-diff-new {
+          padding: 0 5px; border-radius: 4px;
+          background: var(--gl-accent-soft); color: var(--gl-accent-text);
+        }
+        #gl-root .gl-diff-arrow {
+          color: var(--gl-muted); font-size: 10.5px;
+        }
         #gl-root .gl-flag-item {
           background: var(--gl-card); border: 1px solid var(--gl-border); border-radius: 10px;
           padding: 12px 14px; cursor: pointer; transition: border-color 0.12s ease;
@@ -1549,6 +1572,9 @@ defmodule Greenlight.Web.DashboardLive do
             var tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
             var inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
             var modal = document.getElementById("gl-palette-modal");
+            var otherModal =
+              document.getElementById("gl-mcp-modal") ||
+              document.getElementById("gl-confirm-modal");
 
             if (e.key === "Escape" && modal) {
               var closeBtn = document.getElementById("close-palette-btn");
@@ -1559,7 +1585,7 @@ defmodule Greenlight.Web.DashboardLive do
             var isSlash = e.key === "/" && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey;
             var isCmdK = e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "k";
 
-            if ((isSlash || isCmdK) && !modal) {
+            if ((isSlash || isCmdK) && !modal && !otherModal) {
               var openBtn = document.getElementById("open-palette-btn");
               if (openBtn) {
                 e.preventDefault();
@@ -1925,7 +1951,6 @@ defmodule Greenlight.Web.DashboardLive do
                             id="delete-flag-btn"
                             phx-click="delete-flag"
                             phx-value-key={@selected_flag.key}
-                            data-confirm={"Delete flag :#{@selected_flag.key} and all its overrides?"}
                             class="gl-btn gl-btn-deny"
                           >
                             Delete
@@ -2493,9 +2518,9 @@ defmodule Greenlight.Web.DashboardLive do
                                 </div>
 
                                 <%= if entry.diff != [] do %>
-                                  <div class="gl-flex" style="margin-top: 5px;">
+                                  <div class="gl-flex" style="margin-top: 6px;">
                                     <%= for line <- entry.diff do %>
-                                      <span class="gl-badge gl-mono" style="font-size: 10.5px;"><%= line %></span>
+                                      <.diff_badge line={line} />
                                     <% end %>
                                   </div>
                                 <% end %>
@@ -2677,7 +2702,6 @@ defmodule Greenlight.Web.DashboardLive do
                         id="delete-segment-btn"
                         phx-click="delete-segment"
                         phx-value-key={@selected_segment.key}
-                        data-confirm={"Delete segment @#{@selected_segment.key} and detach it from all flags?"}
                         class="gl-btn gl-btn-deny"
                       >
                         Delete
@@ -3158,13 +3182,13 @@ defmodule Greenlight.Web.DashboardLive do
         <div
           id="gl-mcp-modal"
           class="gl-palette-backdrop"
-          phx-window-keydown="close-mcp-modal"
+          phx-window-keydown={if is_nil(@pending_confirm), do: "close-mcp-modal"}
           phx-key="Escape"
         >
           <div
             class="gl-palette-box"
             style="max-width: 640px;"
-            phx-click-away="close-mcp-modal"
+            phx-click-away={if is_nil(@pending_confirm), do: "close-mcp-modal"}
           >
             <div class="gl-palette-head" style="justify-content: space-between;">
               <div>
@@ -3368,6 +3392,88 @@ defmodule Greenlight.Web.DashboardLive do
           </div>
         </div>
       <% end %>
+
+      <%!-- Shared Confirmation Modal --%>
+      <% confirm_modal = resolve_confirm_modal(@pending_confirm, assigns) %>
+      <%= if confirm_modal do %>
+        <div
+          id="gl-confirm-modal"
+          class="gl-palette-backdrop"
+          style="z-index: 70;"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gl-confirm-modal-title"
+          phx-window-keydown="cancel-confirm"
+          phx-key="Escape"
+        >
+          <div
+            class="gl-palette-box"
+            style="max-width: 440px;"
+            phx-click-away="cancel-confirm"
+          >
+            <div class="gl-palette-head" style="justify-content: space-between;">
+              <strong id="gl-confirm-modal-title" style="font-size: 14px;">
+                <%= confirm_modal.title_prefix %><span class={if confirm_modal.mono_subject?, do: "gl-mono", else: ""}><%= confirm_modal.subject %></span><%= confirm_modal.title_suffix %>
+              </strong>
+              <button
+                type="button"
+                id="close-confirm-modal-btn"
+                phx-click="cancel-confirm"
+                class="gl-btn gl-btn-sm"
+                aria-label="Close"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div style="padding: 16px;">
+              <%= if confirm_modal.subtitle && confirm_modal.subtitle != "" do %>
+                <div class="gl-muted" style="margin-bottom: 10px;">
+                  <%= confirm_modal.subtitle %>
+                </div>
+              <% end %>
+
+              <p style="margin: 0; font-size: 13px; line-height: 1.5;">
+                <%= confirm_modal.body %>
+              </p>
+
+              <%= if confirm_modal.badges != [] do %>
+                <div class="gl-flex" style="margin-top: 10px;">
+                  <%= for badge <- confirm_modal.badges do %>
+                    <%= if Map.get(confirm_modal, :diff_badges?, false) do %>
+                      <.diff_badge line={badge} />
+                    <% else %>
+                      <span class="gl-badge gl-mono" style="font-size: 10.5px;"><%= badge %></span>
+                    <% end %>
+                  <% end %>
+                </div>
+              <% end %>
+            </div>
+
+            <div
+              class="gl-palette-foot"
+              style="justify-content: flex-end; gap: 8px; padding: 12px 16px;"
+            >
+              <button
+                type="button"
+                id="cancel-confirm-btn"
+                phx-click="cancel-confirm"
+                class="gl-btn"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="confirm-action-btn"
+                phx-click="confirm-action"
+                class={"gl-btn #{confirm_modal.confirm_class}"}
+              >
+                <%= confirm_modal.confirm_label %>
+              </button>
+            </div>
+          </div>
+        </div>
+      <% end %>
     </div>
     """
   end
@@ -3547,6 +3653,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:selected_segment_key, selected_segment_key)
       |> maybe_reload_mcp_tokens()
       |> sync_selected_assigns()
+      |> prune_stale_confirm()
       |> recompute_simulation()
 
     case socket.assigns.selected_entity do
@@ -3653,6 +3760,55 @@ defmodule Greenlight.Web.DashboardLive do
     Enum.any?(entities, &(&1.type == type))
   end
 
+  attr :line, :string, required: true
+
+  defp diff_badge(assigns) do
+    assigns = assign(assigns, :parsed, parse_diff_line(assigns.line))
+
+    ~H"""
+    <%= case @parsed do %>
+      <% {:add, text} -> %>
+        <span class="gl-diff-badge gl-diff-add gl-mono"><%= text %></span>
+      <% {:del, text} -> %>
+        <span class="gl-diff-badge gl-diff-del gl-mono"><%= text %></span>
+      <% {:change, label, old_val, new_val} -> %>
+        <span class="gl-diff-badge gl-mono">
+          <%= if label do %>
+            <span class="gl-diff-label"><%= label %>:</span>
+          <% end %>
+          <span class="gl-diff-old"><%= old_val %></span>
+          <span class="gl-diff-arrow" aria-hidden="true">→</span>
+          <span class="gl-diff-new"><%= new_val %></span>
+        </span>
+      <% {:neutral, text} -> %>
+        <span class="gl-diff-badge gl-mono"><%= text %></span>
+    <% end %>
+    """
+  end
+
+  defp parse_diff_line("+" <> _ = line), do: {:add, line}
+  defp parse_diff_line("-" <> _ = line), do: {:del, line}
+  defp parse_diff_line("Flag deleted" = line), do: {:del, line}
+
+  defp parse_diff_line(line) do
+    case String.split(line, " → ", parts: 2) do
+      [left, after_val] ->
+        case String.split(left, ": ", parts: 2) do
+          [label, "payload " <> before_val] ->
+            {:change, "#{label} payload", before_val, after_val}
+
+          [label, before_val] ->
+            {:change, label, before_val, after_val}
+
+          [before_val] ->
+            {:change, nil, before_val, after_val}
+        end
+
+      _ ->
+        {:neutral, line}
+    end
+  end
+
   attr :entities, :list, required: true
   attr :selected, :string, required: true
   attr :event, :string, required: true
@@ -3755,6 +3911,378 @@ defmodule Greenlight.Web.DashboardLive do
         String.contains?(String.downcase(f.description || ""), q)
     end)
   end
+
+  defp execute_confirmed_action(%{action: :toggle_global, key: key, next_enabled: next_val}, socket) do
+    case Greenlight.set_global(key, next_val, actor: current_actor_label(socket)) do
+      {:ok, _} ->
+        label = if next_val, do: "enabled globally", else: "disabled globally"
+        {:noreply, socket |> reload_all() |> set_notice(:success, ":#{key} #{label}")}
+
+      {:error, cs} ->
+        {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
+    end
+  end
+
+  defp execute_confirmed_action(%{action: :rollback_audit, id: id}, socket) do
+    case Greenlight.rollback_flag(id, actor: current_actor_label(socket)) do
+      {:ok, restored} ->
+        {:noreply,
+         socket
+         |> reload_all()
+         |> set_notice(:success, "Rolled back :#{restored.key}")}
+
+      {:error, :no_before_state} ->
+        {:noreply, set_notice(socket, :danger, "Cannot roll back initial creation entry.")}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not roll back change.")}
+    end
+  end
+
+  defp execute_confirmed_action(%{action: :clear_payload, key: key}, socket) do
+    case Greenlight.set_payload(key, nil, actor: current_actor_label(socket)) do
+      {:ok, _} ->
+        {:noreply,
+         socket
+         |> assign(:payload_error, nil)
+         |> reload_all()
+         |> set_notice(:success, "Cleared default payload for :#{key}")}
+
+      {:error, cs} ->
+        {:noreply, assign(socket, :payload_error, format_changeset_error(cs))}
+    end
+  end
+
+  defp execute_confirmed_action(%{action: :reset_flag_stats, key: key}, socket) do
+    Greenlight.reset_stats(key)
+    {:noreply, socket |> reload_all() |> set_notice(:success, "Reset evaluation stats for :#{key}")}
+  end
+
+  defp execute_confirmed_action(
+         %{action: :revoke_mcp_token, id: id, status: status},
+         %{assigns: %{mcp_enabled: true}} = socket
+       ) do
+    case Greenlight.revoke_mcp_token(id) do
+      {:ok, _} ->
+        msg =
+          if status == :pending,
+            do: "Denied MCP elevation request",
+            else: "Revoked MCP agent lease"
+
+        {:noreply,
+         socket
+         |> assign(:mcp_tokens, Greenlight.list_mcp_tokens())
+         |> set_notice(:success, msg)}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not revoke lease.")}
+    end
+  end
+
+  defp execute_confirmed_action(%{action: :delete_flag, key: key}, socket) do
+    if Greenlight.known_flag?(key) do
+      {:noreply, set_notice(socket, :danger, "Registered code flags cannot be deleted.")}
+    else
+      case Greenlight.delete_flag(key, actor: current_actor_label(socket)) do
+        {:ok, _} ->
+          flags = Greenlight.list_flags()
+
+          next_key =
+            case flags do
+              [first | _] -> first.key
+              [] -> nil
+            end
+
+          {:noreply,
+           socket
+           |> assign(:selected_key, next_key)
+           |> reload_all()
+           |> set_notice(:success, "Deleted flag :#{key}")}
+
+        {:error, _} ->
+          {:noreply, set_notice(socket, :danger, "Could not delete flag.")}
+      end
+    end
+  end
+
+  defp execute_confirmed_action(%{action: :delete_segment, key: key}, socket) do
+    case Greenlight.delete_segment(key) do
+      {:ok, _} ->
+        segments = Greenlight.list_segments()
+
+        next_seg =
+          case segments do
+            [first | _] -> first.key
+            [] -> nil
+          end
+
+        {:noreply,
+         socket
+         |> assign(:selected_segment_key, next_seg)
+         |> reload_all()
+         |> set_notice(:success, "Deleted segment @#{key}")}
+
+      {:error, _} ->
+        {:noreply, set_notice(socket, :danger, "Could not delete segment.")}
+    end
+  end
+
+  defp execute_confirmed_action(_pending, socket), do: {:noreply, socket}
+
+  defp prune_stale_confirm(%{assigns: %{pending_confirm: nil}} = socket), do: socket
+
+  defp prune_stale_confirm(socket) do
+    if resolve_confirm_modal(socket.assigns.pending_confirm, socket.assigns) do
+      socket
+    else
+      assign(socket, :pending_confirm, nil)
+    end
+  end
+
+  defp resolve_confirm_modal(nil, _assigns), do: nil
+
+  defp resolve_confirm_modal(%{action: :toggle_global, key: key, next_enabled: next_enabled}, assigns) do
+    case Enum.find(assigns.flags, &(&1.key == key)) do
+      nil ->
+        nil
+
+      flag ->
+        targeting = flag_targeting_summary(flag)
+
+        body =
+          cond do
+            next_enabled ->
+              "Turning this flag ON globally will enable it for everyone immediately (except entities with an explicit OFF override)."
+
+            targeting != "" ->
+              "Turning this flag OFF globally will stop enabling it for everyone. It will fall back to its configured targeting (#{targeting})."
+
+            true ->
+              "Turning this flag OFF globally will disable it for everyone immediately."
+          end
+
+        %{
+          title_prefix: if(next_enabled, do: "Enable ", else: "Disable "),
+          subject: ":#{flag.key}",
+          mono_subject?: true,
+          title_suffix: " globally?",
+          subtitle: flag.description,
+          body: body,
+          badges: [],
+          confirm_label: if(next_enabled, do: "Enable globally", else: "Disable globally"),
+          confirm_class: if(next_enabled, do: "gl-btn-primary", else: "gl-btn-deny")
+        }
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :rollback_audit, id: id} = pending, assigns) do
+    case Enum.find(assigns.audit_logs, &(to_string(&1.id) == to_string(id))) do
+      nil ->
+        nil
+
+      entry ->
+        flag_key = assigns.selected_key || entry.flag_key
+        diff = Map.get(pending, :diff) || []
+
+        body =
+          if diff != [] do
+            "This restores :#{flag_key} to its state immediately before this change, applying the following updates:"
+          else
+            ":#{flag_key} already matches its state immediately before this change."
+          end
+
+        %{
+          title_prefix: "Roll back ",
+          subject: ":#{flag_key}",
+          mono_subject?: true,
+          title_suffix: "?",
+          subtitle: "Restoring state before \"#{entry.summary}\" (by #{entry.actor})",
+          body: body,
+          badges: diff,
+          diff_badges?: true,
+          confirm_label: "Roll back flag",
+          confirm_class: "gl-btn-deny"
+        }
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :clear_payload, key: key}, assigns) do
+    case Enum.find(assigns.flags, &(&1.key == key)) do
+      nil ->
+        nil
+
+      flag ->
+        %{
+          title_prefix: "Clear default payload for ",
+          subject: ":#{flag.key}",
+          mono_subject?: true,
+          title_suffix: "?",
+          subtitle: flag.description,
+          body:
+            "This removes the default JSON payload (setting it to null) for everyone receiving :#{flag.key}. Callers expecting payload keys may fall back to defaults.",
+          badges: [],
+          confirm_label: "Clear payload",
+          confirm_class: "gl-btn-deny"
+        }
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :reset_flag_stats, key: key}, assigns) do
+    case Enum.find(assigns.flags, &(&1.key == key)) do
+      nil ->
+        nil
+
+      flag ->
+        body =
+          if flag.stats.total > 0 do
+            "This permanently clears #{flag.stats.total} recorded evaluations and the last-evaluated timestamp for :#{flag.key}. Stats cannot be restored via audit rollback."
+          else
+            "This permanently clears recorded evaluation counters and the last-evaluated timestamp for :#{flag.key}. Stats cannot be restored via audit rollback."
+          end
+
+        %{
+          title_prefix: "Reset eval stats for ",
+          subject: ":#{flag.key}",
+          mono_subject?: true,
+          title_suffix: "?",
+          subtitle: nil,
+          body: body,
+          badges: [],
+          confirm_label: "Reset stats",
+          confirm_class: "gl-btn-deny"
+        }
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :revoke_mcp_token, id: id}, assigns) do
+    case Enum.find(assigns.mcp_tokens, &(to_string(&1.id) == to_string(id))) do
+      nil ->
+        nil
+
+      tok ->
+        scope =
+          if tok.allowed_flags == [],
+            do: "all flags",
+            else: Enum.map_join(tok.allowed_flags, ", ", &":#{&1}")
+
+        perms = Enum.join(tok.permissions || [], ", ")
+        subtitle = "#{scope} · #{perms}"
+
+        if tok.status == :pending do
+          %{
+            title_prefix: "Deny MCP request \"",
+            subject: tok.label,
+            mono_subject?: false,
+            title_suffix: "\"?",
+            subtitle: subtitle,
+            body:
+              "This permanently denies the pending MCP elevation request. The agent will need to submit a new request.",
+            badges: [],
+            confirm_label: "Deny request",
+            confirm_class: "gl-btn-deny"
+          }
+        else
+          %{
+            title_prefix: "Revoke MCP lease \"",
+            subject: tok.label,
+            mono_subject?: false,
+            title_suffix: "\"?",
+            subtitle: subtitle,
+            body:
+              "This immediately invalidates the agent's bearer token. Any active MCP sessions using this lease will stop working right away.",
+            badges: [],
+            confirm_label: "Revoke lease",
+            confirm_class: "gl-btn-deny"
+          }
+        end
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :delete_flag, key: key}, assigns) do
+    case Enum.find(assigns.flags, &(&1.key == key)) do
+      nil ->
+        nil
+
+      flag ->
+        targeting = flag_targeting_summary(flag)
+
+        body =
+          if targeting != "" do
+            "This permanently deletes :#{flag.key} along with its configured targeting (#{targeting})."
+          else
+            "This permanently deletes :#{flag.key} and its configuration."
+          end
+
+        %{
+          title_prefix: "Delete flag ",
+          subject: ":#{flag.key}",
+          mono_subject?: true,
+          title_suffix: "?",
+          subtitle: flag.description,
+          body: body,
+          badges: [],
+          confirm_label: "Delete flag",
+          confirm_class: "gl-btn-deny"
+        }
+    end
+  end
+
+  defp resolve_confirm_modal(%{action: :delete_segment, key: key}, assigns) do
+    case Enum.find(assigns.segments, &(&1.key == key)) do
+      nil ->
+        nil
+
+      seg ->
+        contents =
+          []
+          |> maybe_append_count(length(seg.members), "member", "members")
+          |> maybe_append_count(length(seg.rules), "rule", "rules")
+          |> Enum.join(", ")
+
+        flag_count = length(seg.flag_keys)
+
+        detach_part =
+          case flag_count do
+            0 -> ""
+            1 -> " and detach it from 1 flag"
+            n -> " and detach it from #{n} flags"
+          end
+
+        contents_part = if contents != "", do: " (#{contents})", else: ""
+
+        %{
+          title_prefix: "Delete segment ",
+          subject: "@#{seg.key}",
+          mono_subject?: true,
+          title_suffix: "?",
+          subtitle: if(seg.description != "", do: seg.description, else: seg.name),
+          body: "This permanently deletes @#{seg.key}#{contents_part}#{detach_part}.",
+          badges: Enum.map(seg.flag_keys, &":#{&1}"),
+          confirm_label: "Delete segment",
+          confirm_class: "gl-btn-deny"
+        }
+    end
+  end
+
+  defp flag_targeting_summary(flag) do
+    parts =
+      []
+      |> maybe_append_count(length(flag.overrides), "override", "overrides")
+      |> maybe_append_count(length(flag.segment_keys), "segment", "segments")
+      |> maybe_append_count(length(flag.rules), "rule", "rules")
+      |> maybe_append_rollout(flag.rollout_percentage)
+
+    Enum.join(parts, ", ")
+  end
+
+  defp maybe_append_count(parts, 0, _singular, _plural), do: parts
+  defp maybe_append_count(parts, 1, singular, _plural), do: parts ++ ["1 #{singular}"]
+  defp maybe_append_count(parts, n, _singular, plural), do: parts ++ ["#{n} #{plural}"]
+
+  defp maybe_append_rollout(parts, pct) when is_integer(pct) and pct > 0,
+    do: parts ++ ["#{pct}% rollout"]
+
+  defp maybe_append_rollout(parts, _pct), do: parts
 
   defp flag_status_badge(flag) do
     cond do

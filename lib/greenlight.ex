@@ -681,8 +681,14 @@ defmodule Greenlight do
         query
       end
 
-    Config.repo().all(query)
-    |> Enum.map(fn entry ->
+    entries = Config.repo().all(query)
+
+    entity_summaries =
+      entries
+      |> Enum.flat_map(fn e -> [e.before_state, e.after_state] end)
+      |> fetch_override_entity_summaries()
+
+    Enum.map(entries, fn entry ->
       %{
         id: entry.id,
         flag_key: entry.flag_key,
@@ -691,11 +697,34 @@ defmodule Greenlight do
         summary: entry.summary,
         before_state: entry.before_state,
         after_state: entry.after_state,
-        diff: build_audit_diff(entry.before_state, entry.after_state),
+        diff: build_audit_diff(entry.before_state, entry.after_state, entity_summaries),
         can_rollback?: not is_nil(entry.before_state),
         inserted_at: entry.inserted_at
       }
     end)
+  end
+
+  @doc """
+  Computes a human-readable list of diff strings between two flag state snapshots.
+  """
+  def audit_diff(before_state, after_state) do
+    summaries = fetch_override_entity_summaries([before_state, after_state])
+    build_audit_diff(before_state, after_state, summaries)
+  end
+
+  @doc """
+  Returns the human-readable diff that rolling back to `audit_log_id` would apply
+  against the flag's current persisted state.
+  """
+  def preview_rollback_diff(audit_log_id) when is_binary(audit_log_id) do
+    case Config.repo().get(AuditLog, audit_log_id) do
+      %AuditLog{flag_key: flag_key, before_state: target_state} when is_map(target_state) ->
+        current_state = capture_flag_snapshot(flag_key)
+        audit_diff(current_state, target_state)
+
+      _ ->
+        []
+    end
   end
 
   def get_audit_log(id) when is_binary(id) do
@@ -2193,42 +2222,138 @@ defmodule Greenlight do
   defp maybe_add_diff(acc, true, text), do: [text | acc]
   defp maybe_add_diff(acc, false, _text), do: acc
 
-  defp build_audit_diff(nil, _after_state), do: ["Initial creation"]
-  defp build_audit_diff(_before_state, nil), do: ["Flag deleted"]
-
-  defp build_audit_diff(before_state, after_state) do
-    []
-    |> maybe_add_diff(
-      before_state["enabled"] != after_state["enabled"],
-      "enabled: #{before_state["enabled"]} → #{after_state["enabled"]}"
-    )
-    |> maybe_add_diff(
-      before_state["rollout_percentage"] != after_state["rollout_percentage"] or
-        before_state["rollout_by"] != after_state["rollout_by"],
-      "rollout: #{before_state["rollout_percentage"]}%/#{before_state["rollout_by"]} → #{after_state["rollout_percentage"]}%/#{after_state["rollout_by"]}"
-    )
-    |> maybe_add_diff(
-      before_state["payload"] != after_state["payload"],
-      "payload: #{format_short_json(before_state["payload"])} → #{format_short_json(after_state["payload"])}"
-    )
-    |> maybe_add_diff(
-      before_state["segment_keys"] != after_state["segment_keys"],
-      "segments: #{length(before_state["segment_keys"] || [])} → #{length(after_state["segment_keys"] || [])}"
-    )
-    |> maybe_add_diff(
-      before_state["rules"] != after_state["rules"],
-      "rules: #{length(before_state["rules"] || [])} → #{length(after_state["rules"] || [])}"
-    )
-    |> maybe_add_diff(
-      before_state["overrides"] != after_state["overrides"],
-      "overrides: #{length(before_state["overrides"] || [])} → #{length(after_state["overrides"] || [])}"
-    )
-    |> maybe_add_diff(
-      before_state["description"] != after_state["description"],
-      "description changed"
-    )
-    |> Enum.reverse()
+  defp fetch_override_entity_summaries(states) do
+    states
+    |> Enum.flat_map(fn
+      %{"overrides" => overrides} when is_list(overrides) -> overrides
+      _ -> []
+    end)
+    |> Enum.filter(fn o -> is_binary(o["entity_type"]) and is_binary(o["entity_id"]) end)
+    |> Enum.group_by(& &1["entity_type"], & &1["entity_id"])
+    |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
   end
+
+  defp build_audit_diff(nil, _after_state, _entity_summaries), do: ["Initial creation"]
+  defp build_audit_diff(_before_state, nil, _entity_summaries), do: ["Flag deleted"]
+
+  defp build_audit_diff(before_state, after_state, entity_summaries) do
+    scalar_diffs =
+      []
+      |> maybe_add_diff(
+        before_state["enabled"] != after_state["enabled"],
+        "global: #{on_off(before_state["enabled"])} → #{on_off(after_state["enabled"])}"
+      )
+      |> maybe_add_diff(
+        before_state["rollout_percentage"] != after_state["rollout_percentage"] or
+          before_state["rollout_by"] != after_state["rollout_by"],
+        "rollout: #{before_state["rollout_percentage"]}%/#{before_state["rollout_by"]} → #{after_state["rollout_percentage"]}%/#{after_state["rollout_by"]}"
+      )
+      |> maybe_add_diff(
+        before_state["payload"] != after_state["payload"],
+        "payload: #{format_short_json(before_state["payload"])} → #{format_short_json(after_state["payload"])}"
+      )
+      |> maybe_add_diff(
+        before_state["description"] != after_state["description"],
+        "description changed"
+      )
+      |> Enum.reverse()
+
+    scalar_diffs ++
+      diff_segments(before_state["segment_keys"], after_state["segment_keys"]) ++
+      diff_rules(before_state["rules"], after_state["rules"]) ++
+      diff_overrides(before_state["overrides"], after_state["overrides"], entity_summaries)
+  end
+
+  defp diff_segments(before_keys, after_keys) do
+    before_set = MapSet.new(before_keys || [])
+    after_set = MapSet.new(after_keys || [])
+
+    added =
+      MapSet.difference(after_set, before_set)
+      |> Enum.sort()
+      |> Enum.map(&"+segment @#{&1}")
+
+    removed =
+      MapSet.difference(before_set, after_set)
+      |> Enum.sort()
+      |> Enum.map(&"-segment @#{&1}")
+
+    added ++ removed
+  end
+
+  defp diff_rules(before_rules, after_rules) do
+    before_norm = Enum.map(before_rules || [], &rule_signature/1)
+    after_norm = Enum.map(after_rules || [], &rule_signature/1)
+
+    added = (after_norm -- before_norm) |> Enum.map(&"+rule #{format_rule_sig(&1)}")
+    removed = (before_norm -- after_norm) |> Enum.map(&"-rule #{format_rule_sig(&1)}")
+
+    added ++ removed
+  end
+
+  defp rule_signature(r) when is_map(r) do
+    {r["field"] || r[:field] || "", r["op"] || r[:op] || "", r["value"] || r[:value] || ""}
+  end
+
+  defp format_rule_sig({field, op, value}), do: "#{field} #{op} #{value}"
+
+  defp diff_overrides(before_list, after_list, entity_summaries) do
+    before_map = Map.new(before_list || [], fn o -> {{o["entity_type"], o["entity_id"]}, o} end)
+    after_map = Map.new(after_list || [], fn o -> {{o["entity_type"], o["entity_id"]}, o} end)
+
+    keys =
+      MapSet.union(MapSet.new(Map.keys(before_map)), MapSet.new(Map.keys(after_map)))
+      |> Enum.sort()
+
+    Enum.flat_map(keys, fn {type, id} = key ->
+      before_ov = Map.get(before_map, key)
+      after_ov = Map.get(after_map, key)
+      target = format_override_target(type, id, entity_summaries)
+
+      case {before_ov, after_ov} do
+        {nil, %{} = ov} ->
+          payload_suffix =
+            if is_nil(ov["payload"]),
+              do: "",
+              else: " (payload: #{format_short_json(ov["payload"])})"
+
+          ["+override #{target}: #{on_off(ov["enabled"])}#{payload_suffix}"]
+
+        {%{} = ov, nil} ->
+          ["-override #{target} (was #{on_off(ov["enabled"])})"]
+
+        {%{} = b, %{} = a} ->
+          []
+          |> maybe_add_diff(
+            b["enabled"] != a["enabled"],
+            "override #{target}: #{on_off(b["enabled"])} → #{on_off(a["enabled"])}"
+          )
+          |> maybe_add_diff(
+            b["payload"] != a["payload"],
+            "override #{target} payload: #{format_short_json(b["payload"])} → #{format_short_json(a["payload"])}"
+          )
+          |> maybe_add_diff(
+            (b["note"] || "") != (a["note"] || ""),
+            "override #{target}: note updated"
+          )
+          |> Enum.reverse()
+      end
+    end)
+  end
+
+  defp format_override_target(type, id, entity_summaries) do
+    label =
+      case entity_summaries |> Map.get(type, %{}) |> Map.get(id) do
+        %{label: l} when is_binary(l) and l != "" -> l
+        _ -> truncate_id(to_string(id))
+      end
+
+    "#{type} #{label}"
+  end
+
+  defp on_off(true), do: "ON"
+  defp on_off(false), do: "OFF"
+  defp on_off(other), do: to_string(other)
 
   defp format_short_json(nil), do: "null"
 
