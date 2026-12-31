@@ -18,10 +18,26 @@ defmodule Greenlight.Flags do
         def flags do
           [
             new_editor: "Enable the redesigned editor",
-            beta_exports: [description: "New export pipeline", default: false, payload: %{version: 2}]
+            beta_exports: [description: "New export pipeline", default: false, payload: %{version: 2}],
+            entity_tagging_background: [
+              description: "Background AI entity extraction pipeline",
+              group: :entity_tagging
+            ],
+            entity_tagging: [
+              description: "Studio Entity Packs UI",
+              group: :entity_tagging,
+              requires: [:entity_tagging_background]
+            ]
           ]
         end
       end
+
+  Supported options per flag:
+    * `:description` — Human-readable description shown in `/admin/flags`
+    * `:default` — Boolean default when no DB record exists (default `false`)
+    * `:payload` — Optional default JSON-compatible payload returned by `Greenlight.payload/3`
+    * `:group` — Optional visual group tag (atom or string) for stacking related flags in `/admin/flags`
+    * `:requires` — Optional prerequisite flag key or list of flag keys that must also evaluate to `true` for the same context
   """
 
   @type flag_key :: atom() | String.t()

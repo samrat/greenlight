@@ -210,7 +210,8 @@ defmodule Greenlight.Stats do
   """
   def classify_health(flag, stats, now \\ DateTime.utc_now()) do
     globally_unconditional? =
-      flag.enabled == true and (flag.overrides || []) == []
+      flag.enabled == true and (flag.overrides || []) == [] and
+        (Map.get(flag, :requires) || []) == []
 
     old_enough? =
       case flag.updated_at do

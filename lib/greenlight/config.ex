@@ -69,12 +69,73 @@ defmodule Greenlight.Config do
     * a module implementing `flags/0` (see `Greenlight.Flags`) — recommended so
       Phoenix code reloading picks up flag changes without restarting the server
     * a `{module, function, args}` MFA tuple or 0-arity function returning a list
-    * a list of `key: "description"`, `key: [description: "...", default: false]`, or `:key`
+    * a list of `key: "description"`, `key: [description: "...", default: false, group: :billing, requires: [:parent]]`, or `:key`
   """
   def known_flags do
     Application.get_env(:greenlight, :flags, [])
     |> resolve_raw_flags()
     |> Enum.map(&normalize_flag/1)
+  end
+
+  @doc """
+  Validates that no registered flags form a circular `requires:` dependency.
+  Raises `ArgumentError` if a cycle is detected.
+  """
+  def validate_prerequisites! do
+    case validate_prerequisites(known_flags()) do
+      :ok ->
+        :ok
+
+      {:error, {:cycle, path}} ->
+        chain = Enum.map_join(path, " -> ", &":#{&1}")
+        raise ArgumentError, "Circular Greenlight flag prerequisite detected: #{chain}"
+    end
+  end
+
+  @doc """
+  Checks a list of normalized flag definitions for circular `requires:` dependencies.
+  Returns `:ok` or `{:error, {:cycle, [flag_key, ...]}}`.
+  """
+  def validate_prerequisites(flags \\ known_flags()) when is_list(flags) do
+    graph = Map.new(flags, fn f -> {f.key, Map.get(f, :requires, [])} end)
+    keys = Enum.map(flags, & &1.key)
+
+    keys
+    |> Enum.reduce_while({:ok, MapSet.new()}, fn key, {:ok, done} ->
+      if MapSet.member?(done, key) do
+        {:cont, {:ok, done}}
+      else
+        case dfs_check_cycle(key, graph, [], MapSet.new(), done) do
+          {:ok, next_done} -> {:cont, {:ok, next_done}}
+          {:error, _} = err -> {:halt, err}
+        end
+      end
+    end)
+    |> case do
+      {:ok, _done} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc """
+  Returns all transitive prerequisite flag keys for `flag_key` (cycle-safe).
+  """
+  def transitive_prerequisites(flag_key, known_by_key \\ known_flags_by_key()) do
+    key = normalize_key(flag_key)
+    collect_prerequisites(key, known_by_key, MapSet.new([key]), [])
+  end
+
+  @doc """
+  Returns a map of `%{parent_key => [dependent_child_key, ...]}` from registered flags.
+  """
+  def dependents_by_key(flags \\ known_flags()) do
+    flags
+    |> Enum.reduce(%{}, fn flag, acc ->
+      Enum.reduce(Map.get(flag, :requires, []), acc, fn req_key, inner ->
+        Map.update(inner, req_key, [flag.key], &[flag.key | &1])
+      end)
+    end)
+    |> Map.new(fn {k, children} -> {k, children |> Enum.uniq() |> Enum.sort()} end)
   end
 
   defp resolve_raw_flags(nil), do: []
@@ -96,7 +157,14 @@ defmodule Greenlight.Config do
   end
 
   defp normalize_flag({key, desc}) when is_binary(desc) do
-    %{key: normalize_key(key), description: desc, default: false, payload: nil}
+    %{
+      key: normalize_key(key),
+      description: desc,
+      default: false,
+      payload: nil,
+      group: nil,
+      requires: []
+    }
   end
 
   defp normalize_flag({key, opts}) when is_list(opts) do
@@ -104,7 +172,9 @@ defmodule Greenlight.Config do
       key: normalize_key(key),
       description: Keyword.get(opts, :description, ""),
       default: Keyword.get(opts, :default, false),
-      payload: Keyword.get(opts, :payload, nil)
+      payload: Keyword.get(opts, :payload, nil),
+      group: normalize_group(Keyword.get(opts, :group)),
+      requires: normalize_requires(Keyword.get(opts, :requires))
     }
   end
 
@@ -113,12 +183,105 @@ defmodule Greenlight.Config do
       key: normalize_key(key),
       description: Map.get(opts, :description, ""),
       default: Map.get(opts, :default, false),
-      payload: Map.get(opts, :payload, nil)
+      payload: Map.get(opts, :payload, nil),
+      group: normalize_group(Map.get(opts, :group)),
+      requires: normalize_requires(Map.get(opts, :requires))
     }
   end
 
   defp normalize_flag(key) when is_atom(key) or is_binary(key) do
-    %{key: normalize_key(key), description: "", default: false, payload: nil}
+    %{
+      key: normalize_key(key),
+      description: "",
+      default: false,
+      payload: nil,
+      group: nil,
+      requires: []
+    }
+  end
+
+  defp normalize_group(nil), do: nil
+  defp normalize_group(group) when is_atom(group), do: Atom.to_string(group)
+
+  defp normalize_group(group) when is_binary(group) do
+    case String.trim(group) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_group(_), do: nil
+
+  defp normalize_requires(nil), do: []
+  defp normalize_requires(key) when is_atom(key) or is_binary(key), do: normalize_requires([key])
+
+  defp normalize_requires(list) when is_list(list) do
+    list
+    |> Enum.flat_map(fn
+      nil ->
+        []
+
+      k when is_atom(k) ->
+        [Atom.to_string(k)]
+
+      k when is_binary(k) ->
+        case normalize_key(k) do
+          "" -> []
+          norm -> [norm]
+        end
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+  end
+
+  defp normalize_requires(_), do: []
+
+  defp dfs_check_cycle(node, graph, path, visiting, done) do
+    cond do
+      MapSet.member?(visiting, node) ->
+        cycle_start = path |> Enum.reverse() |> Enum.drop_while(&(&1 != node))
+        {:error, {:cycle, cycle_start ++ [node]}}
+
+      MapSet.member?(done, node) ->
+        {:ok, done}
+
+      true ->
+        next_visiting = MapSet.put(visiting, node)
+        next_path = [node | path]
+        neighbors = Map.get(graph, node, [])
+
+        neighbors
+        |> Enum.reduce_while({:ok, done}, fn neighbor, {:ok, acc_done} ->
+          case dfs_check_cycle(neighbor, graph, next_path, next_visiting, acc_done) do
+            {:ok, updated_done} -> {:cont, {:ok, updated_done}}
+            {:error, _} = err -> {:halt, err}
+          end
+        end)
+        |> case do
+          {:ok, final_done} -> {:ok, MapSet.put(final_done, node)}
+          {:error, _} = err -> err
+        end
+    end
+  end
+
+  defp collect_prerequisites(flag_key, known_by_key, visited, acc) do
+    requires =
+      case Map.get(known_by_key, flag_key) do
+        %{requires: list} when is_list(list) -> list
+        _ -> []
+      end
+
+    Enum.reduce(requires, acc, fn req_key, inner_acc ->
+      if MapSet.member?(visited, req_key) do
+        inner_acc
+      else
+        next_visited = MapSet.put(visited, req_key)
+        collect_prerequisites(req_key, known_by_key, next_visited, [req_key | inner_acc])
+      end
+    end)
+    |> Enum.uniq()
   end
 
   def known_flags_by_key do

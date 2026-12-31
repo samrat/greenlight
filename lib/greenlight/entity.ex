@@ -298,6 +298,45 @@ defmodule Greenlight.Entity do
 
   def fetch_one(_, _), do: nil
 
+  def fetch_records_many(_entity_type, []), do: %{}
+
+  def fetch_records_many(entity_type, ids) when is_list(ids) do
+    unique_ids = ids |> Enum.map(&to_string/1) |> Enum.uniq()
+
+    case Config.entity_by_type(entity_type) do
+      nil ->
+        %{}
+
+      %{mode: :module, module: mod} ->
+        Enum.reduce(unique_ids, %{}, fn id, acc ->
+          case mod.fetch_one(id) do
+            nil -> acc
+            rec -> Map.put(acc, id, rec)
+          end
+        end)
+
+      %{mode: :schema} = spec ->
+        cast_ids =
+          unique_ids
+          |> Enum.flat_map(fn raw ->
+            case cast_pk(raw, spec.pk_type) do
+              {:ok, val} -> [val]
+              :error -> []
+            end
+          end)
+
+        if cast_ids == [] do
+          %{}
+        else
+          from(r in spec.schema, where: field(r, ^spec.pk) in ^cast_ids)
+          |> Config.repo().all()
+          |> Map.new(fn record ->
+            {record |> Map.get(spec.pk) |> to_string(), record}
+          end)
+        end
+    end
+  end
+
   def summarize(entity_type, record) do
     case Config.entity_by_type(entity_type) do
       %{mode: :schema} = spec ->

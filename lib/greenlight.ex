@@ -8,12 +8,13 @@ defmodule Greenlight do
   ## Evaluation Precedence
 
   1. Process-scoped test override (`put_test_override/2`)
-  2. Explicit entity overrides, in configured `entities:` order (first = highest precedence)
-  3. Global `enabled` toggle
-  4. Attached Segments (hand-picked members or segment rules)
-  5. Flag-level runtime attribute targeting rules
-  6. Deterministic percentage rollout sticky by configured `rollout_by` entity
-  7. Registered flag default (or `false`)
+  2. Flag prerequisites (`requires: [:parent_flag]` — evaluated for the same context; short-circuits to `{false, {:prerequisite_failed, parent_key}}` if any prerequisite is `false`)
+  3. Explicit entity overrides, in configured `entities:` order (first = highest precedence)
+  4. Global `enabled` toggle
+  5. Attached Segments (hand-picked members or segment rules)
+  6. Flag-level runtime attribute targeting rules
+  7. Deterministic percentage rollout sticky by configured `rollout_by` entity
+  8. Registered flag default (or `false`)
   """
 
   import Ecto.Query, warn: false
@@ -33,6 +34,7 @@ defmodule Greenlight do
 
   def known_flags, do: Config.known_flags()
   def known_flag?(flag), do: Map.has_key?(Config.known_flags_by_key(), normalize_key(flag))
+  def validate_flags!, do: Config.validate_prerequisites!()
   def entities, do: Config.entities()
   def rule_field_options, do: Entity.rule_field_options()
   def topic, do: Config.topic()
@@ -230,22 +232,16 @@ defmodule Greenlight do
   def evaluate_payload(flag, opts \\ []) do
     flag_key = normalize_key(flag)
     {track?, eval_opts} = extract_track_opt(opts)
+    known_by_key = Config.known_flags_by_key()
 
     {result, resolved_payload, reason} =
-      case get_test_override(flag_key) do
-        {:ok, {value, {:ok, test_payload}}} ->
-          {value, if(value, do: test_payload, else: nil), :test_override}
-
-        {:ok, {value, :none}} ->
-          {value, if(value, do: default_registered_payload(flag_key), else: nil), :test_override}
-
-        {:ok, value} when is_boolean(value) ->
-          {value, if(value, do: default_registered_payload(flag_key), else: nil), :test_override}
+      case evaluate_test_override(flag_key, known_by_key) do
+        {:ok, outcome} ->
+          outcome
 
         :none ->
           ctx = normalize_context(eval_opts)
-          snapshot = load_cached_snapshot(flag_key)
-          evaluate_snapshot(flag_key, snapshot, ctx)
+          do_evaluate_flag(flag_key, ctx, known_by_key, MapSet.new([flag_key]))
       end
 
     if track? do
@@ -1555,6 +1551,63 @@ defmodule Greenlight do
     end
   end
 
+  @doc """
+  Evaluates `flag`'s prerequisites for a batch of `{entity_type, entity_id}`
+  targets (without recording telemetry) and returns a map of
+  `%{{entity_type, entity_id} => failed_prerequisite_key}` for every target
+  whose prerequisites currently evaluate to `false`.
+
+  Used by the dashboard to surface when an entity's `ON` override (or a
+  candidate search target) is blocked by an unmet prerequisite.
+  """
+  def blocked_prerequisites_for_entities(_flag, []), do: %{}
+
+  def blocked_prerequisites_for_entities(flag, entity_targets) when is_list(entity_targets) do
+    flag_key = normalize_key(flag)
+    known_by_key = Config.known_flags_by_key()
+
+    requires =
+      case Map.get(known_by_key, flag_key) do
+        %{requires: list} when is_list(list) -> list
+        _ -> []
+      end
+
+    if requires == [] do
+      %{}
+    else
+      normalized_targets =
+        entity_targets
+        |> Enum.map(fn {type, id} -> {normalize_key(type), to_string(id)} end)
+        |> Enum.uniq()
+
+      records_by_type =
+        normalized_targets
+        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+        |> Map.new(fn {type, ids} -> {type, Entity.fetch_records_many(type, ids)} end)
+
+      Enum.reduce(normalized_targets, %{}, fn {type, id} = target, acc ->
+        eval_ctx =
+          case records_by_type |> Map.get(type, %{}) |> Map.get(id) do
+            nil ->
+              %{ids: %{type => id}, records: %{}}
+
+            record ->
+              related_opts = Entity.related_context(type, record)
+
+              merge_context(
+                normalize_context(related_opts),
+                %{ids: %{type => id}, records: %{type => record}}
+              )
+          end
+
+        case check_prerequisites(flag_key, eval_ctx, known_by_key, MapSet.new([flag_key])) do
+          :ok -> acc
+          {:failed, req_key} -> Map.put(acc, target, req_key)
+        end
+      end)
+    end
+  end
+
   def search_entities(entity_type, query \\ "", limit \\ 10) do
     Entity.search(entity_type, query, limit)
   end
@@ -1564,6 +1617,8 @@ defmodule Greenlight do
   end
 
   def format_reason(:test_override), do: "Test override"
+  def format_reason(:prerequisite_failed), do: "Prerequisite failed"
+  def format_reason({:prerequisite_failed, req_key}), do: "Requires :#{req_key}"
 
   def format_reason({:override, entity_type}) do
     label =
@@ -1585,9 +1640,124 @@ defmodule Greenlight do
   def format_reason(:default), do: "Default"
   def format_reason(other), do: inspect(other)
 
+  @doc """
+  Groups a list of hydrated flags (as returned by `list_flags/0`) into ordered
+  visual sections based on explicit `group:` tags and auto-inferred key prefixes.
+
+  When no flags belong to any group, returns a single ungrouped section with
+  `id: nil, label: nil` so callers can render a flat list without clutter.
+
+  Within each group, parent prerequisite flags are ordered before their
+  dependent children, with alphabetical tie-breaking.
+  """
+  def group_flags(flags) when is_list(flags) do
+    has_any_group? = Enum.any?(flags, &(not is_nil(Map.get(&1, :resolved_group))))
+
+    if not has_any_group? do
+      [%{id: nil, label: nil, flags: sort_flags_by_dependency(flags)}]
+    else
+      grouped = Enum.group_by(flags, &Map.get(&1, :resolved_group))
+
+      named_sections =
+        grouped
+        |> Map.delete(nil)
+        |> Enum.map(fn {group_name, group_flags} ->
+          %{
+            id: group_name,
+            label: format_group_label(group_name),
+            flags: sort_flags_by_dependency(group_flags)
+          }
+        end)
+        |> Enum.sort_by(&String.downcase(&1.label))
+
+      case Map.get(grouped, nil, []) do
+        [] ->
+          named_sections
+
+        ungrouped ->
+          named_sections ++
+            [%{id: "__other__", label: "Other", flags: sort_flags_by_dependency(ungrouped)}]
+      end
+    end
+  end
+
+  @doc """
+  Formats a group identifier (e.g. `"entity_tagging"` or `"AI & Studio"`) for display.
+  """
+  def format_group_label(nil), do: nil
+
+  def format_group_label(group) when is_binary(group) do
+    if Regex.match?(~r/^[a-z0-9_]+$/, group) do
+      group
+      |> String.split("_", trim: true)
+      |> Enum.map_join(" ", &String.capitalize/1)
+    else
+      group
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Private Evaluation Helpers
   # ---------------------------------------------------------------------------
+
+  defp evaluate_test_override(flag_key, known_by_key) do
+    case get_test_override(flag_key) do
+      {:ok, {value, {:ok, test_payload}}} ->
+        {:ok, {value, if(value, do: test_payload, else: nil), :test_override}}
+
+      {:ok, {value, :none}} ->
+        {:ok,
+         {value, if(value, do: default_registered_payload(flag_key, known_by_key), else: nil),
+          :test_override}}
+
+      {:ok, value} when is_boolean(value) ->
+        {:ok,
+         {value, if(value, do: default_registered_payload(flag_key, known_by_key), else: nil),
+          :test_override}}
+
+      :none ->
+        :none
+    end
+  end
+
+  defp do_evaluate_flag(flag_key, ctx, known_by_key, visited) do
+    case check_prerequisites(flag_key, ctx, known_by_key, visited) do
+      :ok ->
+        snapshot = load_cached_snapshot(flag_key)
+        evaluate_snapshot(flag_key, snapshot, ctx, known_by_key)
+
+      {:failed, req_key} ->
+        {false, nil, {:prerequisite_failed, req_key}}
+    end
+  end
+
+  defp check_prerequisites(flag_key, ctx, known_by_key, visited) do
+    requires =
+      case Map.get(known_by_key, flag_key) do
+        %{requires: list} when is_list(list) -> list
+        _ -> []
+      end
+
+    Enum.reduce_while(requires, :ok, fn req_key, :ok ->
+      if MapSet.member?(visited, req_key) do
+        {:halt, {:failed, req_key}}
+      else
+        outcome =
+          case evaluate_test_override(req_key, known_by_key) do
+            {:ok, res} ->
+              res
+
+            :none ->
+              do_evaluate_flag(req_key, ctx, known_by_key, MapSet.put(visited, req_key))
+          end
+
+        case outcome do
+          {true, _payload, _reason} -> {:cont, :ok}
+          {false, _payload, _reason} -> {:halt, {:failed, req_key}}
+        end
+      end
+    end)
+  end
 
   defp load_cached_snapshot(flag_key) do
     Cache.fetch(flag_key, fn ->
@@ -1640,21 +1810,21 @@ defmodule Greenlight do
     end)
   end
 
-  defp evaluate_snapshot(flag_key, :not_found, _ctx) do
-    meta = Map.get(Config.known_flags_by_key(), flag_key)
+  defp evaluate_snapshot(flag_key, :not_found, _ctx, known_by_key) do
+    meta = Map.get(known_by_key, flag_key)
     default = (meta && meta.default) || false
     payload = if default, do: meta && meta.payload, else: nil
     {default, payload, :default}
   end
 
-  defp evaluate_snapshot(flag_key, snapshot, ctx) do
+  defp evaluate_snapshot(flag_key, snapshot, ctx, known_by_key) do
     case match_override(snapshot.overrides, ctx) do
       {:ok, entity_type, %{enabled: val, payload: ov_payload}} ->
         resolved_payload =
           cond do
             not val -> nil
             not is_nil(ov_payload) -> ov_payload
-            true -> fallback_flag_payload(flag_key, snapshot.payload)
+            true -> fallback_flag_payload(flag_key, snapshot.payload, known_by_key)
           end
 
         {val, resolved_payload, {:override, entity_type}}
@@ -1668,18 +1838,20 @@ defmodule Greenlight do
           end
 
         resolved_payload =
-          if enabled, do: fallback_flag_payload(flag_key, snapshot.payload), else: nil
+          if enabled, do: fallback_flag_payload(flag_key, snapshot.payload, known_by_key), else: nil
 
         {enabled, resolved_payload, reason}
     end
   end
 
-  defp fallback_flag_payload(_flag_key, payload) when not is_nil(payload), do: payload
+  defp fallback_flag_payload(_flag_key, payload, _known_by_key) when not is_nil(payload),
+    do: payload
 
-  defp fallback_flag_payload(flag_key, nil), do: default_registered_payload(flag_key)
+  defp fallback_flag_payload(flag_key, nil, known_by_key),
+    do: default_registered_payload(flag_key, known_by_key)
 
-  defp default_registered_payload(flag_key) do
-    case Map.get(Config.known_flags_by_key(), flag_key) do
+  defp default_registered_payload(flag_key, known_by_key) do
+    case Map.get(known_by_key, flag_key) do
       %{payload: p} -> p
       _ -> nil
     end
@@ -1998,7 +2170,10 @@ defmodule Greenlight do
       |> Enum.group_by(& &1.entity_type, & &1.entity_id)
       |> Map.new(fn {type, ids} -> {type, Entity.fetch_many(type, ids)} end)
 
-    known_by_key = Config.known_flags_by_key()
+    known_flags_list = Config.known_flags()
+    known_by_key = Map.new(known_flags_list, &{&1.key, &1})
+    dependents_by_key = Config.dependents_by_key(known_flags_list)
+    resolved_groups = resolve_flag_groups(flags, known_flags_list, known_by_key)
     local_deltas = Stats.all_local_deltas()
     entity_order = Config.entity_types() |> Enum.with_index() |> Map.new()
 
@@ -2054,6 +2229,10 @@ defmodule Greenlight do
         rules: flag.rules || [],
         segment_keys: flag.segment_keys || [],
         overrides: hydrated_overrides,
+        group: meta && meta.group,
+        resolved_group: Map.get(resolved_groups, flag.key),
+        requires: (meta && meta.requires) || [],
+        required_by: Map.get(dependents_by_key, flag.key, []),
         registered?: meta != nil,
         persisted?: flag.id != nil,
         updated_at: flag.updated_at,
@@ -2062,6 +2241,160 @@ defmodule Greenlight do
 
       Map.put(base, :health, Stats.classify_health(base, flag_stats))
     end)
+  end
+
+  defp resolve_flag_groups(flags, known_flags_list, known_by_key) do
+    # Build complete universe of keys + explicit groups so auto-prefix detection
+    # is consistent between list_flags/0 and get_flag/1.
+    all_entries =
+      (Enum.map(known_flags_list, &{&1.key, &1.group}) ++
+         Enum.map(flags, fn f ->
+           meta = Map.get(known_by_key, f.key)
+           {f.key, meta && meta.group}
+         end))
+      |> Map.new()
+
+    explicit_prefixes =
+      all_entries
+      |> Map.values()
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> Enum.map(fn g -> {normalize_group_prefix(g), g} end)
+      |> Enum.reject(fn {p, _g} -> p == "" end)
+      |> Enum.sort_by(fn {p, _g} -> -String.length(p) end)
+
+    # 1. Explicit groups win; ungrouped flags matching an explicit group prefix join it.
+    {assigned, ungrouped_keys} =
+      Enum.reduce(all_entries, {%{}, []}, fn {key, explicit}, {acc, rest} ->
+        cond do
+          not is_nil(explicit) ->
+            {Map.put(acc, key, explicit), rest}
+
+          match = match_explicit_group_prefix(key, explicit_prefixes) ->
+            {Map.put(acc, key, match), rest}
+
+          true ->
+            {acc, [key | rest]}
+        end
+      end)
+
+    # 2. Auto-group remaining flags that share an underscore- or dot-delimited prefix (2+ flags).
+    auto_assigned =
+      ungrouped_keys
+      |> Enum.group_by(&first_key_token/1)
+      |> Enum.reduce(%{}, fn
+        {_first, [_single]}, acc ->
+          acc
+
+        {_first, bucket}, acc ->
+          sep = if Enum.any?(bucket, &String.contains?(&1, ".")), do: ".", else: "_"
+          token_lists = Enum.map(bucket, &key_tokens(&1, sep))
+          prefix = token_lists |> longest_common_token_prefix() |> Enum.join(sep)
+
+          if prefix == "" do
+            acc
+          else
+            Enum.reduce(bucket, acc, &Map.put(&2, &1, prefix))
+          end
+      end)
+
+    Map.merge(auto_assigned, assigned)
+  end
+
+  defp normalize_group_prefix(group) do
+    group
+    |> String.downcase()
+    |> String.replace(~r/[^a-z0-9]+/, "_")
+    |> String.trim("_")
+  end
+
+  defp match_explicit_group_prefix(key, explicit_prefixes) do
+    Enum.find_value(explicit_prefixes, fn {prefix, group_name} ->
+      if key == prefix or String.starts_with?(key, prefix <> "_") or
+           String.starts_with?(key, prefix <> ".") do
+        group_name
+      else
+        nil
+      end
+    end)
+  end
+
+  defp first_key_token(key) do
+    sep = if String.contains?(key, "."), do: ".", else: "_"
+    key |> key_tokens(sep) |> List.first("")
+  end
+
+  defp key_tokens(key, sep), do: String.split(key, sep, trim: true)
+
+  defp longest_common_token_prefix([first | rest]) do
+    Enum.reduce(rest, first, fn tokens, acc ->
+      acc
+      |> Enum.zip(tokens)
+      |> Enum.take_while(fn {a, b} -> a == b end)
+      |> Enum.map(&elem(&1, 0))
+    end)
+  end
+
+  defp longest_common_token_prefix([]), do: []
+
+  defp sort_flags_by_dependency(flags) do
+    by_key = Map.new(flags, &{&1.key, &1})
+    key_set = MapSet.new(Map.keys(by_key))
+
+    in_degree =
+      Map.new(flags, fn f ->
+        deps =
+          (Map.get(f, :requires) || [])
+          |> Enum.filter(&(&1 != f.key and MapSet.member?(key_set, &1)))
+          |> Enum.uniq()
+
+        {f.key, length(deps)}
+      end)
+
+    children_map =
+      Enum.reduce(flags, %{}, fn f, acc ->
+        (Map.get(f, :requires) || [])
+        |> Enum.filter(&(&1 != f.key and MapSet.member?(key_set, &1)))
+        |> Enum.uniq()
+        |> Enum.reduce(acc, fn parent, inner ->
+          Map.update(inner, parent, [f.key], &[f.key | &1])
+        end)
+      end)
+
+    initial_ready =
+      in_degree
+      |> Enum.filter(fn {_k, deg} -> deg == 0 end)
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.sort()
+
+    ordered_keys = topo_sort_keys(initial_ready, in_degree, children_map, [])
+
+    remaining_keys =
+      (Map.keys(by_key) -- ordered_keys)
+      |> Enum.sort()
+
+    Enum.map(ordered_keys ++ remaining_keys, &Map.fetch!(by_key, &1))
+  end
+
+  defp topo_sort_keys([], _in_degree, _children_map, acc), do: Enum.reverse(acc)
+
+  defp topo_sort_keys([current | rest_ready], in_degree, children_map, acc) do
+    children = Map.get(children_map, current, [])
+
+    {next_in_degree, newly_ready} =
+      Enum.reduce(children, {in_degree, []}, fn child, {deg_acc, ready_acc} ->
+        new_deg = Map.get(deg_acc, child, 1) - 1
+        updated_deg = Map.put(deg_acc, child, new_deg)
+
+        if new_deg == 0 do
+          {updated_deg, [child | ready_acc]}
+        else
+          {updated_deg, ready_acc}
+        end
+      end)
+
+    next_ready = (rest_ready ++ newly_ready) |> Enum.sort()
+    topo_sort_keys(next_ready, next_in_degree, children_map, [current | acc])
   end
 
   defp hydrate_segments(segments, flags_by_segment) do
@@ -2389,9 +2722,16 @@ defmodule Greenlight do
 
   defp resolve_subscription_topics(opts) when is_list(opts) do
     if Keyword.keyword?(opts) and Keyword.has_key?(opts, :flags) do
+      known_by_key = Config.known_flags_by_key()
+
       flag_topics =
         opts
         |> Keyword.get(:flags, [])
+        |> Enum.flat_map(fn flag ->
+          key = normalize_key(flag)
+          [key | Config.transitive_prerequisites(key, known_by_key)]
+        end)
+        |> Enum.uniq()
         |> Enum.map(&flag_topic/1)
 
       rest = Keyword.delete(opts, :flags)

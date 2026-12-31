@@ -87,6 +87,7 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:flags, flags)
       |> assign(:segments, segments)
       |> assign(:flag_filter, "")
+      |> assign(:collapsed_groups, MapSet.new())
       |> assign(:selected_key, selected_key)
       |> assign(:selected_segment_key, selected_segment_key)
       |> assign(:notice, nil)
@@ -106,6 +107,8 @@ defmodule Greenlight.Web.DashboardLive do
       |> assign(:override_search, "")
       |> assign(:override_note, "")
       |> assign(:override_results, [])
+      |> assign(:blocked_overrides, %{})
+      |> assign(:blocked_search_entities, %{})
       # Segment member search (results shown only when typing)
       |> assign(:seg_entity_type, default_entity_type)
       |> assign(:seg_search, "")
@@ -518,6 +521,17 @@ defmodule Greenlight.Web.DashboardLive do
 
   def handle_event("filter-flags", %{"q" => q}, socket) do
     {:noreply, assign(socket, :flag_filter, q || "")}
+  end
+
+  def handle_event("toggle-group", %{"group" => group_id}, socket) do
+    collapsed = socket.assigns.collapsed_groups
+
+    next =
+      if MapSet.member?(collapsed, group_id),
+        do: MapSet.delete(collapsed, group_id),
+        else: MapSet.put(collapsed, group_id)
+
+    {:noreply, assign(socket, :collapsed_groups, next)}
   end
 
   def handle_event("select-flag", %{"key" => key}, socket) do
@@ -963,10 +977,13 @@ defmodule Greenlight.Web.DashboardLive do
           do: Greenlight.search_entities(type, socket.assigns.override_search, 8),
           else: []
 
+      blocked_search = compute_blocked_search_entities(socket.assigns.selected_flag, results)
+
       {:noreply,
        socket
        |> assign(:override_entity_type, type)
-       |> assign(:override_results, results)}
+       |> assign(:override_results, results)
+       |> assign(:blocked_search_entities, blocked_search)}
     else
       {:noreply, socket}
     end
@@ -981,11 +998,14 @@ defmodule Greenlight.Web.DashboardLive do
         do: Greenlight.search_entities(socket.assigns.override_entity_type, q, 8),
         else: []
 
+    blocked_search = compute_blocked_search_entities(socket.assigns.selected_flag, results)
+
     {:noreply,
      socket
      |> assign(:override_search, q)
      |> assign(:override_note, note)
-     |> assign(:override_results, results)}
+     |> assign(:override_results, results)
+     |> assign(:blocked_search_entities, blocked_search)}
   end
 
   def handle_event(
@@ -1004,15 +1024,28 @@ defmodule Greenlight.Web.DashboardLive do
            actor: actor
          ) do
       {:ok, _} ->
-        action = if enabled, do: "Enabled", else: "Disabled"
+        {notice_kind, notice_msg} =
+          if enabled do
+            case Greenlight.blocked_prerequisites_for_entities(key, [{type, id}]) do
+              %{{^type, ^id} => req_key} ->
+                {:warn,
+                 "Saved ON override on :#{key}, but it's blocked while :#{req_key} is OFF for this #{type}"}
+
+              _ ->
+                {:success, "Enabled :#{key} for #{type}"}
+            end
+          else
+            {:success, "Disabled :#{key} for #{type}"}
+          end
 
         {:noreply,
          socket
          |> assign(:override_search, "")
          |> assign(:override_results, [])
+         |> assign(:blocked_search_entities, %{})
          |> assign(:override_note, "")
          |> reload_all()
-         |> set_notice(:success, "#{action} :#{key} for #{type}")}
+         |> set_notice(notice_kind, notice_msg)}
 
       {:error, cs} ->
         {:noreply, set_notice(socket, :danger, format_changeset_error(cs))}
@@ -1370,6 +1403,32 @@ defmodule Greenlight.Web.DashboardLive do
         #gl-root .gl-flag-item.is-selected {
           border-color: var(--gl-accent); box-shadow: 0 0 0 1px var(--gl-accent);
         }
+        #gl-root .gl-group-block {
+          display: flex; flex-direction: column; gap: 6px;
+        }
+        #gl-root .gl-group-header {
+          display: flex; align-items: center; justify-content: space-between; width: 100%;
+          border: none; background: transparent; padding: 6px 4px 2px;
+          color: var(--gl-muted); font-size: 11px; font-weight: 700;
+          text-transform: uppercase; letter-spacing: 0.05em; cursor: pointer;
+        }
+        #gl-root .gl-group-header:hover { color: var(--gl-text); }
+        #gl-root .gl-req-badge {
+          display: inline-flex; align-items: center; gap: 4px;
+          padding: 2px 7px; border-radius: 6px;
+          font-size: 11px; font-weight: 500; line-height: 1.35;
+          background: var(--gl-subtle); border: 1px solid var(--gl-border); color: var(--gl-muted);
+        }
+        #gl-root .gl-req-badge.is-on {
+          background: var(--gl-accent-soft); border-color: rgba(16, 185, 129, 0.35); color: var(--gl-accent-text);
+        }
+        #gl-root .gl-req-badge.is-off {
+          background: var(--gl-warn-soft); border-color: rgba(245, 158, 11, 0.35); color: var(--gl-warn-text);
+        }
+        #gl-root .gl-req-btn {
+          cursor: pointer; transition: border-color 0.12s ease, background 0.12s ease;
+        }
+        #gl-root .gl-req-btn:hover { border-color: var(--gl-border-strong); color: var(--gl-text); }
         #gl-root .gl-switch {
           position: relative; width: 38px; height: 21px; border-radius: 9999px; border: none;
           background: var(--gl-border-strong); cursor: pointer; transition: background 0.15s ease; flex-shrink: 0;
@@ -1408,6 +1467,9 @@ defmodule Greenlight.Web.DashboardLive do
         }
         #gl-root .gl-notice-success {
           color: var(--gl-accent-text); border: 1px solid rgba(16, 185, 129, 0.45);
+        }
+        #gl-root .gl-notice-warn {
+          color: var(--gl-warn-text); border: 1px solid rgba(245, 158, 11, 0.5);
         }
         #gl-root .gl-notice-danger {
           color: var(--gl-danger-text); border: 1px solid rgba(239, 68, 68, 0.45);
@@ -1797,85 +1859,129 @@ defmodule Greenlight.Web.DashboardLive do
 
         <%!-- ===================== VIEW 1: FLAGS MASTER-DETAIL ===================== --%>
         <%= if @view_mode == "flags" do %>
+          <% flags_by_key = Map.new(@flags, &{&1.key, &1}) %>
+          <% visible_flags = filtered_flags(@flags, @flag_filter) %>
+          <% flag_sections = Greenlight.group_flags(visible_flags) %>
           <div class="gl-grid">
             <%!-- Left Sidebar --%>
             <aside class="gl-stack">
-              <form phx-change="filter-flags">
+              <form id="filter-flags-form" phx-change="filter-flags">
                 <input
                   type="text"
                   name="q"
                   value={@flag_filter}
-                  placeholder="Filter flags..."
+                  placeholder="Filter flags or groups..."
                   phx-debounce="150"
                   class="gl-input"
                 />
               </form>
 
               <div id="flags-list" class="gl-stack">
-                <%= for flag <- filtered_flags(@flags, @flag_filter) do %>
-                  <% {badge_label, badge_class} = flag_status_badge(flag) %>
+                <%= for section <- flag_sections do %>
+                  <% collapsed? =
+                    not is_nil(section.id) and String.trim(@flag_filter) == "" and
+                      MapSet.member?(@collapsed_groups, section.id) %>
                   <div
-                    id={"flag-row-#{flag.key}"}
-                    phx-click="select-flag"
-                    phx-value-key={flag.key}
-                    class={"gl-flag-item #{if @selected_key == flag.key, do: "is-selected", else: ""}"}
+                    id={if section.id, do: "flag-group-#{section_dom_id(section.id)}", else: nil}
+                    class="gl-group-block"
                   >
-                    <div class="gl-row-start">
-                      <div style="min-width: 0;">
-                        <div class="gl-flex">
-                          <strong class="gl-mono" style="font-size: 12.5px;">:<%= flag.key %></strong>
-                          <span class={"gl-badge #{badge_class}"}><%= badge_label %></span>
-                          <%= if flag.health == :ready_to_cleanup do %>
-                            <span class="gl-badge gl-badge-warn" title="Globally ON with no overrides">
-                              Cleanup?
-                            </span>
-                          <% end %>
-                        </div>
-                        <%= if flag.description != "" do %>
-                          <div class="gl-muted" style="margin-top: 4px;"><%= flag.description %></div>
-                        <% end %>
-                      </div>
-
+                    <%= if section.label do %>
                       <button
                         type="button"
-                        id={"quick-toggle-#{flag.key}"}
-                        phx-click="toggle-global"
-                        phx-value-key={flag.key}
-                        title={if flag.enabled, do: "Disable globally", else: "Enable globally"}
-                        class={"gl-switch #{if flag.enabled, do: "is-on", else: ""}"}
-                      />
-                    </div>
-
-                    <div class="gl-muted" style="margin-top: 8px; font-size: 11px;">
-                      <%= length(flag.overrides) %> override<%= if length(flag.overrides) == 1, do: "", else: "s" %>
-                      <%= if flag.segment_keys != [] do %>
-                        · <%= length(flag.segment_keys) %> segment<%= if length(flag.segment_keys) == 1, do: "", else: "s" %>
-                      <% end %>
-                      · <%= length(flag.rules) %> rule<%= if length(flag.rules) == 1, do: "", else: "s" %>
-                      <%= if flag.rollout_percentage > 0 do %>
-                        · <%= flag.rollout_percentage %>%
-                      <% end %>
-                      ·
-                      <%= if flag.stats.total > 0 do %>
-                        <span
-                          class="gl-eval-meter"
-                          style="gap: 4px;"
-                          title={"#{flag.stats.true_count} true · #{flag.stats.false_count} false"}
-                        >
-                          <span><%= flag.stats.total %> evals</span>
-                          <span class="gl-eval-track gl-eval-track-sm">
-                            <span class="gl-eval-fill" style={"width: #{flag.stats.true_pct}%"}></span>
-                          </span>
-                          <span><%= flag.stats.true_pct %>%</span>
+                        id={"flag-group-toggle-#{section_dom_id(section.id)}"}
+                        phx-click="toggle-group"
+                        phx-value-group={section.id}
+                        class="gl-group-header"
+                      >
+                        <span class="gl-flex" style="gap: 5px;">
+                          <span aria-hidden="true"><%= if collapsed?, do: "▸", else: "▾" %></span>
+                          <span><%= section.label %></span>
                         </span>
-                      <% else %>
-                        0 evals
+                        <span class="gl-badge" style="font-size: 10px;"><%= length(section.flags) %></span>
+                      </button>
+                    <% end %>
+
+                    <%= unless collapsed? do %>
+                      <%= for flag <- section.flags do %>
+                        <% {badge_label, badge_class} = flag_status_badge(flag) %>
+                        <div
+                          id={"flag-row-#{flag.key}"}
+                          phx-click="select-flag"
+                          phx-value-key={flag.key}
+                          class={"gl-flag-item #{if @selected_key == flag.key, do: "is-selected", else: ""}"}
+                        >
+                          <div class="gl-row-start">
+                            <div style="min-width: 0;">
+                              <div class="gl-flex">
+                                <strong class="gl-mono" style="font-size: 12.5px;">:<%= flag.key %></strong>
+                                <span class={"gl-badge #{badge_class}"}><%= badge_label %></span>
+                                <%= if flag.health == :ready_to_cleanup do %>
+                                  <span class="gl-badge gl-badge-warn" title="Globally ON with no overrides">
+                                    Cleanup?
+                                  </span>
+                                <% end %>
+                              </div>
+                              <%= if flag.requires != [] do %>
+                                <div class="gl-flex" style="margin-top: 5px; gap: 4px;">
+                                  <%= for req_key <- flag.requires do %>
+                                    <span
+                                      id={"flag-req-badge-#{flag.key}-#{req_key}"}
+                                      class={"gl-req-badge gl-mono #{prerequisite_badge_class(flags_by_key, req_key)}"}
+                                      title={prerequisite_tooltip(flags_by_key, req_key)}
+                                    >
+                                      ↳ requires :<%= req_key %>
+                                    </span>
+                                  <% end %>
+                                </div>
+                              <% end %>
+                              <%= if flag.description != "" do %>
+                                <div class="gl-muted" style="margin-top: 4px;"><%= flag.description %></div>
+                              <% end %>
+                            </div>
+
+                            <button
+                              type="button"
+                              id={"quick-toggle-#{flag.key}"}
+                              phx-click="toggle-global"
+                              phx-value-key={flag.key}
+                              title={if flag.enabled, do: "Disable globally", else: "Enable globally"}
+                              class={"gl-switch #{if flag.enabled, do: "is-on", else: ""}"}
+                            />
+                          </div>
+
+                          <div class="gl-muted" style="margin-top: 8px; font-size: 11px;">
+                            <%= length(flag.overrides) %> override<%= if length(flag.overrides) == 1, do: "", else: "s" %>
+                            <%= if flag.segment_keys != [] do %>
+                              · <%= length(flag.segment_keys) %> segment<%= if length(flag.segment_keys) == 1, do: "", else: "s" %>
+                            <% end %>
+                            · <%= length(flag.rules) %> rule<%= if length(flag.rules) == 1, do: "", else: "s" %>
+                            <%= if flag.rollout_percentage > 0 do %>
+                              · <%= flag.rollout_percentage %>%
+                            <% end %>
+                            ·
+                            <%= if flag.stats.total > 0 do %>
+                              <span
+                                class="gl-eval-meter"
+                                style="gap: 4px;"
+                                title={"#{flag.stats.true_count} true · #{flag.stats.false_count} false"}
+                              >
+                                <span><%= flag.stats.total %> evals</span>
+                                <span class="gl-eval-track gl-eval-track-sm">
+                                  <span class="gl-eval-fill" style={"width: #{flag.stats.true_pct}%"}></span>
+                                </span>
+                                <span><%= flag.stats.true_pct %>%</span>
+                              </span>
+                            <% else %>
+                              0 evals
+                            <% end %>
+                          </div>
+                        </div>
                       <% end %>
-                    </div>
+                    <% end %>
                   </div>
                 <% end %>
 
-                <%= if filtered_flags(@flags, @flag_filter) == [] do %>
+                <%= if visible_flags == [] do %>
                   <div class="gl-empty">No matching flags.</div>
                 <% end %>
               </div>
@@ -1898,6 +2004,11 @@ defmodule Greenlight.Web.DashboardLive do
                           <span class={"gl-badge #{if @selected_flag.registered?, do: "gl-badge-info", else: ""}"}>
                             <%= if @selected_flag.registered?, do: "Registered", else: "Custom" %>
                           </span>
+                          <%= if @selected_flag.resolved_group do %>
+                            <span id="flag-group-badge" class="gl-badge gl-badge-purple">
+                              <%= Greenlight.format_group_label(@selected_flag.resolved_group) %>
+                            </span>
+                          <% end %>
                         </div>
 
                         <%= if @editing_description do %>
@@ -1930,6 +2041,39 @@ defmodule Greenlight.Web.DashboardLive do
                             >
                               <%= if @selected_flag.description != "", do: "Edit", else: "+ Add description" %>
                             </button>
+                          </div>
+                        <% end %>
+
+                        <%= if @selected_flag.requires != [] or @selected_flag.required_by != [] do %>
+                          <div id="flag-dependencies-strip" class="gl-flex" style="margin-top: 8px; gap: 6px;">
+                            <%= for req_key <- @selected_flag.requires do %>
+                              <button
+                                type="button"
+                                id={"detail-req-#{req_key}"}
+                                phx-click="select-flag"
+                                phx-value-key={req_key}
+                                class={"gl-req-badge gl-req-btn gl-mono #{prerequisite_badge_class(flags_by_key, req_key)}"}
+                                title={prerequisite_tooltip(flags_by_key, req_key)}
+                              >
+                                <span>↳ requires :<%= req_key %></span>
+                                <span style="opacity: 0.78; font-size: 10px;">
+                                  · <%= prerequisite_status_text(flags_by_key, req_key) %>
+                                </span>
+                              </button>
+                            <% end %>
+
+                            <%= for child_key <- @selected_flag.required_by do %>
+                              <button
+                                type="button"
+                                id={"detail-dep-#{child_key}"}
+                                phx-click="select-flag"
+                                phx-value-key={child_key}
+                                class="gl-req-badge gl-req-btn gl-mono"
+                                title={"Dependent flag :#{child_key} requires :#{@selected_flag.key}"}
+                              >
+                                <span>required by :<%= child_key %> →</span>
+                              </button>
+                            <% end %>
                           </div>
                         <% end %>
                       </div>
@@ -2120,6 +2264,7 @@ defmodule Greenlight.Web.DashboardLive do
                           <div id="override-search-results" class="gl-list" style="margin-bottom: 12px;">
                             <%= for entity <- @override_results do %>
                               <% existing = override_for_entity(@selected_flag, entity.entity_type, entity.id) %>
+                              <% blocked_req = Map.get(@blocked_search_entities, {entity.entity_type, entity.id}) %>
                               <div id={"override-pick-#{entity.entity_type}-#{entity.id}"} class="gl-list-row">
                                 <div class="gl-flex">
                                   <strong><%= entity.label %></strong>
@@ -2129,6 +2274,15 @@ defmodule Greenlight.Web.DashboardLive do
                                   <%= if existing do %>
                                     <span class={"gl-badge #{if existing.enabled, do: "gl-badge-on", else: "gl-badge-deny"}"}>
                                       <%= if existing.enabled, do: "ON", else: "OFF" %>
+                                    </span>
+                                  <% end %>
+                                  <%= if blocked_req do %>
+                                    <span
+                                      id={"search-blocked-#{entity.entity_type}-#{entity.id}"}
+                                      class="gl-req-badge is-off gl-mono"
+                                      title={"Prerequisite :#{blocked_req} currently evaluates to OFF for this #{entity.entity_type}"}
+                                    >
+                                      ↳ :<%= blocked_req %> OFF
                                     </span>
                                   <% end %>
                                 </div>
@@ -2191,6 +2345,10 @@ defmodule Greenlight.Web.DashboardLive do
                       <% else %>
                         <div id="active-overrides-list" class="gl-list">
                           <%= for o <- @selected_flag.overrides do %>
+                            <% blocked_req =
+                              if o.enabled,
+                                do: Map.get(@blocked_overrides, {o.entity_type, o.entity_id}),
+                                else: nil %>
                             <div id={"active-override-#{o.entity_type}-#{o.entity_id}"} class="gl-list-row">
                               <div>
                                 <div class="gl-flex">
@@ -2199,6 +2357,18 @@ defmodule Greenlight.Web.DashboardLive do
                                   </span>
                                   <strong><%= o.entity.label %></strong>
                                   <span class="gl-badge"><%= o.entity_type %></span>
+                                  <%= if blocked_req do %>
+                                    <button
+                                      type="button"
+                                      id={"override-blocked-#{o.entity_type}-#{o.entity_id}"}
+                                      phx-click="select-flag"
+                                      phx-value-key={blocked_req}
+                                      class="gl-req-badge gl-req-btn is-off gl-mono"
+                                      title={"Override is ON, but evaluates to OFF for this #{o.entity_type} because prerequisite :#{blocked_req} is OFF. Click to inspect :#{blocked_req}."}
+                                    >
+                                      Blocked · :<%= blocked_req %> OFF →
+                                    </button>
+                                  <% end %>
                                   <%= if not is_nil(o.payload) do %>
                                     <span class="gl-badge gl-badge-info gl-mono" title={Jason.encode!(o.payload)}>
                                       payload
@@ -2555,7 +2725,7 @@ defmodule Greenlight.Web.DashboardLive do
                     <div id="simulator-card" class="gl-card">
                       <h3 class="gl-card-title">Test Evaluation</h3>
                       <div class="gl-muted" style="margin-bottom: 12px;">
-                        <%= precedence_label(@entities) %> · dry run (doesn't affect eval stats)
+                        <%= precedence_label(@entities, @selected_flag.requires != []) %> · dry run (doesn't affect eval stats)
                       </div>
 
                       <div class="gl-stack">
@@ -2997,6 +3167,13 @@ defmodule Greenlight.Web.DashboardLive do
                               via <%= Greenlight.format_reason(row.reason) %>
                             </span>
                           </div>
+                          <%= if row.flag.requires != [] do %>
+                            <div class="gl-flex" style="margin-top: 4px; gap: 4px;">
+                              <%= for req_key <- row.flag.requires do %>
+                                <span class="gl-req-badge gl-mono">↳ requires :<%= req_key %></span>
+                              <% end %>
+                            </div>
+                          <% end %>
                           <%= if row.flag.description != "" do %>
                             <div class="gl-muted" style="margin-top: 3px;"><%= row.flag.description %></div>
                           <% end %>
@@ -3110,6 +3287,9 @@ defmodule Greenlight.Web.DashboardLive do
                           <span class="gl-badge gl-badge-on">Flag</span>
                           <strong class="gl-mono">:<%= item.key %></strong>
                           <span class={"gl-badge #{item.badge_class}"}><%= item.badge_label %></span>
+                          <%= if item.group_label do %>
+                            <span class="gl-badge gl-badge-purple"><%= item.group_label %></span>
+                          <% end %>
                         </div>
                         <%= if item.description != "" do %>
                           <span class="gl-muted" style="max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
@@ -3488,7 +3668,19 @@ defmodule Greenlight.Web.DashboardLive do
 
     flag_items =
       socket.assigns.flags
-      |> rank_local_items(q, fn f -> {[f.key], [f.description || ""]} end, 6)
+      |> rank_local_items(
+        q,
+        fn f ->
+          group_terms =
+            case f.resolved_group do
+              nil -> []
+              g -> [g, Greenlight.format_group_label(g)]
+            end
+
+          {[f.key | group_terms], [f.description || ""]}
+        end,
+        6
+      )
       |> Enum.map(fn f ->
         {badge_label, badge_class} = flag_status_badge(f)
 
@@ -3496,6 +3688,7 @@ defmodule Greenlight.Web.DashboardLive do
           kind: :flag,
           key: f.key,
           description: f.description || "",
+          group_label: Greenlight.format_group_label(f.resolved_group),
           badge_label: badge_label,
           badge_class: badge_class
         }
@@ -3694,12 +3887,37 @@ defmodule Greenlight.Web.DashboardLive do
         do: format_pretty_json(selected_flag.payload),
         else: ""
 
+    blocked_overrides = compute_blocked_overrides(selected_flag)
+    blocked_search = compute_blocked_search_entities(selected_flag, socket.assigns.override_results)
+
     socket
     |> assign(:selected_flag, selected_flag)
     |> assign(:selected_segment, selected_segment)
     |> assign(:audit_logs, audit_logs)
     |> assign(:payload_draft, payload_draft)
+    |> assign(:blocked_overrides, blocked_overrides)
+    |> assign(:blocked_search_entities, blocked_search)
   end
+
+  defp compute_blocked_overrides(%{key: key, requires: reqs, overrides: overrides})
+       when is_list(reqs) and reqs != [] do
+    targets =
+      overrides
+      |> Enum.filter(& &1.enabled)
+      |> Enum.map(&{&1.entity_type, &1.entity_id})
+
+    Greenlight.blocked_prerequisites_for_entities(key, targets)
+  end
+
+  defp compute_blocked_overrides(_), do: %{}
+
+  defp compute_blocked_search_entities(%{key: key, requires: reqs}, results)
+       when is_list(reqs) and reqs != [] and is_list(results) and results != [] do
+    targets = Enum.map(results, &{&1.entity_type, &1.id})
+    Greenlight.blocked_prerequisites_for_entities(key, targets)
+  end
+
+  defp compute_blocked_search_entities(_, _), do: %{}
 
   defp recompute_simulation(socket) do
     case socket.assigns.selected_key do
@@ -3725,8 +3943,9 @@ defmodule Greenlight.Web.DashboardLive do
   defp set_notice(socket, kind, message) do
     ref = make_ref()
 
-    if kind == :success and connected?(socket) do
-      Process.send_after(self(), {:clear_notice, ref}, 3_000)
+    if kind in [:success, :warn] and connected?(socket) do
+      delay = if kind == :warn, do: 6_000, else: 3_000
+      Process.send_after(self(), {:clear_notice, ref}, delay)
     end
 
     assign(socket, :notice, %{kind: kind, message: message, ref: ref})
@@ -3872,14 +4091,15 @@ defmodule Greenlight.Web.DashboardLive do
 
   defp overrides_heading(_entities), do: "Entity Overrides"
 
-  defp precedence_label(entities) do
+  defp precedence_label(entities, has_prerequisites?) do
     prefix =
       case entities do
         [] -> "Entity overrides"
         list -> Enum.map_join(list, " → ", &"#{&1.singular} override")
       end
 
-    "Precedence: #{prefix} → Global ON → Segments → Rules → % Rollout → Default"
+    prereq_prefix = if has_prerequisites?, do: "Prerequisites → ", else: ""
+    "Precedence: #{prereq_prefix}#{prefix} → Global ON → Segments → Rules → % Rollout → Default"
   end
 
   defp search_placeholder(entities, type) do
@@ -3907,9 +4127,52 @@ defmodule Greenlight.Web.DashboardLive do
     q = String.downcase(String.trim(query))
 
     Enum.filter(flags, fn f ->
+      group_str = String.downcase(f.resolved_group || "")
+      group_label = String.downcase(Greenlight.format_group_label(f.resolved_group) || "")
+
       String.contains?(String.downcase(f.key), q) or
-        String.contains?(String.downcase(f.description || ""), q)
+        String.contains?(String.downcase(f.description || ""), q) or
+        String.contains?(group_str, q) or
+        String.contains?(group_label, q) or
+        Enum.any?(f.requires || [], &String.contains?(String.downcase(&1), q))
     end)
+  end
+
+  defp section_dom_id(id) when is_binary(id) do
+    id
+    |> String.downcase()
+    |> String.replace(~r/[^a-z0-9_-]+/, "-")
+    |> String.trim("-")
+  end
+
+  defp prerequisite_badge_class(flags_by_key, req_key) do
+    case Map.get(flags_by_key, req_key) do
+      %{enabled: true} ->
+        "is-on"
+
+      %{overrides: ovs, segment_keys: segs, rules: rules, rollout_percentage: pct}
+      when ovs != [] or segs != [] or rules != [] or pct > 0 ->
+        ""
+
+      _ ->
+        "is-off"
+    end
+  end
+
+  defp prerequisite_status_text(flags_by_key, req_key) do
+    case Map.get(flags_by_key, req_key) do
+      nil ->
+        "unregistered"
+
+      flag ->
+        {label, _cls} = flag_status_badge(flag)
+        label
+    end
+  end
+
+  defp prerequisite_tooltip(flags_by_key, req_key) do
+    status = prerequisite_status_text(flags_by_key, req_key)
+    "Prerequisite :#{req_key} (#{status}) must evaluate to true for the same context"
   end
 
   defp execute_confirmed_action(%{action: :toggle_global, key: key, next_enabled: next_val}, socket) do
@@ -4048,17 +4311,53 @@ defmodule Greenlight.Web.DashboardLive do
 
       flag ->
         targeting = flag_targeting_summary(flag)
+        flags_by_key = Map.new(assigns.flags, &{&1.key, &1})
 
-        body =
+        off_reqs =
+          (flag.requires || [])
+          |> Enum.filter(fn req_key ->
+            prerequisite_badge_class(flags_by_key, req_key) == "is-off"
+          end)
+
+        dependent_flags = flag.required_by || []
+
+        {body, badges} =
           cond do
+            next_enabled and off_reqs != [] ->
+              {
+                "Turning this flag ON globally will enable it whenever its prerequisites are also enabled. Note that the following prerequisite flag(s) are currently OFF:",
+                Enum.map(off_reqs, &"↳ requires :#{&1}")
+              }
+
             next_enabled ->
-              "Turning this flag ON globally will enable it for everyone immediately (except entities with an explicit OFF override)."
+              {
+                "Turning this flag ON globally will enable it for everyone immediately (except entities with an explicit OFF override).",
+                []
+              }
+
+            targeting != "" and dependent_flags != [] ->
+              {
+                "Turning this flag OFF globally will fall back to its configured targeting (#{targeting}). Any context where this flag evaluates to OFF will also block dependent flags:",
+                Enum.map(dependent_flags, &":#{&1}")
+              }
+
+            dependent_flags != [] ->
+              {
+                "Turning this flag OFF globally will disable it for everyone immediately and also block dependent flags that require it:",
+                Enum.map(dependent_flags, &":#{&1}")
+              }
 
             targeting != "" ->
-              "Turning this flag OFF globally will stop enabling it for everyone. It will fall back to its configured targeting (#{targeting})."
+              {
+                "Turning this flag OFF globally will stop enabling it for everyone. It will fall back to its configured targeting (#{targeting}).",
+                []
+              }
 
             true ->
-              "Turning this flag OFF globally will disable it for everyone immediately."
+              {
+                "Turning this flag OFF globally will disable it for everyone immediately.",
+                []
+              }
           end
 
         %{
@@ -4068,7 +4367,7 @@ defmodule Greenlight.Web.DashboardLive do
           title_suffix: " globally?",
           subtitle: flag.description,
           body: body,
-          badges: [],
+          badges: badges,
           confirm_label: if(next_enabled, do: "Enable globally", else: "Disable globally"),
           confirm_class: if(next_enabled, do: "gl-btn-primary", else: "gl-btn-deny")
         }

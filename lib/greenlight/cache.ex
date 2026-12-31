@@ -98,6 +98,8 @@ defmodule Greenlight.Cache do
 
   @impl true
   def init(_opts) do
+    Config.validate_prerequisites!()
+
     :ets.new(@table, [:named_table, :set, :public, read_concurrency: true])
     Stats.ensure_table()
 
