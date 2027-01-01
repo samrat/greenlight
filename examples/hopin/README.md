@@ -29,7 +29,7 @@ Then open:
 - **HopIn App:** [http://localhost:4000](http://localhost:4000)
 - **Greenlight Dashboard:** [http://localhost:4000/admin/flags](http://localhost:4000/admin/flags)
 
-> Tip: Open both URLs side by side, switch Riders/Cities in HopIn, and toggle flags or edit JSON payloads in `/admin/flags` to watch the UI react live.
+> Tip: Open both URLs side by side, switch Riders in HopIn, and toggle flags or edit JSON payloads in `/admin/flags` to watch the UI react live.
 
 ### Database Configuration
 

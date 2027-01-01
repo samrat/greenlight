@@ -230,33 +230,83 @@ body {
   color: #ffffff;
 }
 
-/* Minimal Route Summary */
-#hopin-app .route-summary {
+/* Stylized City Route Map */
+#hopin-app .map-frame {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
   background: var(--subtle);
-  border-radius: 10px;
-  padding: 14px 16px;
+}
+
+#hopin-app .city-map-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+#hopin-app .map-area-label {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  fill: #94a3b8;
+  pointer-events: none;
+  user-select: none;
+}
+
+#hopin-app .map-area-label.water {
+  fill: #60a5fa;
+  font-style: italic;
+}
+
+#hopin-app .map-pin-label {
+  font-size: 11px;
+  font-weight: 700;
+  fill: #0f172a;
+  paint-order: stroke;
+  stroke: rgba(255, 255, 255, 0.94);
+  stroke-width: 3.5px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  user-select: none;
+}
+
+#hopin-app .route-path-v2 {
+  stroke-dasharray: 10 5;
+  animation: hopin-route-flow 1.4s linear infinite;
+}
+
+@keyframes hopin-route-flow {
+  from { stroke-dashoffset: 30; }
+  to { stroke-dashoffset: 0; }
+}
+
+#hopin-app .av-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hopin-av-pulse 2s ease-in-out infinite;
+}
+
+@keyframes hopin-av-pulse {
+  0%, 100% { opacity: 0.16; transform: scale(1); }
+  50% { opacity: 0.34; transform: scale(1.25); }
+}
+
+#hopin-app .map-footer {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 5px;
 }
 
-#hopin-app .route-endpoints {
+#hopin-app .map-route-names {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 13px;
-}
-
-#hopin-app .route-line {
-  flex: 1;
-  height: 2px;
-  background: #cbd5e1;
-  position: relative;
-}
-
-#hopin-app .route-line.v2 {
-  background: linear-gradient(90deg, #10b981, #0ea5e9);
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
 }
 
 #hopin-app .eta-line {
@@ -506,6 +556,18 @@ body {
 
 #hopin-app .inspector-toggle:hover {
   color: var(--text);
+}
+
+#hopin-app .context-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding-bottom: 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--muted);
 }
 
 #hopin-app .flag-list {

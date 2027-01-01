@@ -66,7 +66,20 @@ defmodule HopinWeb.RideLiveTest do
     assert render(view) =~ "Wayfarer OS v4.2"
   end
 
-  test "reacts live to scoped company and global PubSub updates", %{conn: conn, acme: acme} do
+  test "reacts live to scoped company and global PubSub updates", %{
+    conn: conn,
+    acme: acme,
+    sf: sf
+  } do
+    {:ok, solo} =
+      Accounts.create_rider(%{
+        name: "Zoe Patel",
+        email: "zoe@example.com",
+        tier: "standard",
+        company_id: nil,
+        home_city_id: sf.id
+      })
+
     {:ok, view, _html} = live(conn, ~p"/")
 
     refute has_element?(view, "[data-testid='tier-autonomous']")
@@ -75,10 +88,10 @@ defmodule HopinWeb.RideLiveTest do
     {:ok, _} = Greenlight.set_override(:autonomous_rides, :company, acme.id, true)
     assert has_element?(view, "[data-testid='tier-autonomous']")
 
-    # Switching to Personal (no company) removes company override effect
+    # Switching to a rider outside Acme Corp removes company override effect
     view
-    |> element("#company-switcher-form")
-    |> render_change(%{"company_id" => ""})
+    |> element("#rider-switcher-form")
+    |> render_change(%{"rider_id" => solo.id})
 
     refute has_element?(view, "[data-testid='tier-autonomous']")
 
@@ -283,14 +296,26 @@ defmodule HopinWeb.RideLiveTest do
     assert html =~ "gl-diff-add"
     assert html =~ "+override city San Francisco: ON"
 
-    [latest | _] = Greenlight.list_audit_logs(flag: :autonomous_rides, limit: 5)
+    [latest, older | _] = Greenlight.list_audit_logs(flag: :autonomous_rides, limit: 5)
     assert latest.diff == [~s(override city San Francisco payload: null → {"blah":true})]
 
-    # Rollback preview modal shows the reverse diff with diff colors
+    # Latest entry shows "Undo", older entries show "Undo to here"
+    assert has_element?(view, "#rollback-audit-#{latest.id}", "Undo")
+    assert has_element?(view, "#rollback-audit-#{older.id}", "Undo to here")
+
+    # Rollback preview modal on latest entry shows the reverse diff with diff colors
     view |> element("#rollback-audit-#{latest.id}") |> render_click()
     modal_html = render(view)
     assert has_element?(view, "#gl-confirm-modal")
     assert modal_html =~ ~s(<span class="gl-diff-old">{&quot;blah&quot;:true}</span>)
     assert modal_html =~ ~s(<span class="gl-diff-new">null</span>)
+    view |> element("#cancel-confirm-btn") |> render_click()
+
+    # Clicking Restore before on an older entry warns about reverting newer changes
+    view |> element("#rollback-audit-#{older.id}") |> render_click()
+    older_modal = render(view)
+    assert has_element?(view, "#gl-confirm-modal")
+    assert older_modal =~ "also reverting 1 newer change"
+    assert older_modal =~ "Restore snapshot"
   end
 end

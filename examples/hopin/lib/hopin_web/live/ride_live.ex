@@ -21,19 +21,17 @@ defmodule HopinWeb.RideLive do
   @impl true
   def mount(_params, _session, socket) do
     riders = Accounts.list_riders()
-    companies = Accounts.list_companies()
-    cities = Markets.list_cities()
+    fallback_city = List.first(Markets.list_cities())
 
     rider = List.first(riders)
     company = rider && rider.company
-    city = (rider && rider.home_city) || List.first(cities)
+    city = (rider && rider.home_city) || fallback_city
 
     socket =
       socket
       |> assign(:page_title, "HopIn · Ride-Hailing Demo")
       |> assign(:riders, riders)
-      |> assign(:companies, companies)
-      |> assign(:cities, cities)
+      |> assign(:fallback_city, fallback_city)
       |> assign(:rider, rider)
       |> assign(:company, company)
       |> assign(:city, city)
@@ -53,49 +51,12 @@ defmodule HopinWeb.RideLive do
   def handle_event("select_rider", %{"rider_id" => rider_id}, socket) do
     rider = Enum.find(socket.assigns.riders, &(&1.id == rider_id)) || socket.assigns.rider
     company = rider && rider.company
-    city = (rider && rider.home_city) || socket.assigns.city
+    city = (rider && rider.home_city) || socket.assigns.fallback_city
 
     socket =
       socket
       |> assign(:rider, rider)
       |> assign(:company, company)
-      |> assign(:city, city)
-      |> assign(:selected_route_id, nil)
-      |> assign(:active_trip, nil)
-      |> recompute_state()
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_event("select_company", %{"company_id" => ""}, socket) do
-    socket =
-      socket
-      |> assign(:company, nil)
-      |> assign(:active_trip, nil)
-      |> recompute_state()
-
-    {:noreply, socket}
-  end
-
-  def handle_event("select_company", %{"company_id" => company_id}, socket) do
-    company = Enum.find(socket.assigns.companies, &(&1.id == company_id))
-
-    socket =
-      socket
-      |> assign(:company, company)
-      |> assign(:active_trip, nil)
-      |> recompute_state()
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_event("select_city", %{"city_id" => city_id}, socket) do
-    city = Enum.find(socket.assigns.cities, &(&1.id == city_id)) || socket.assigns.city
-
-    socket =
-      socket
       |> assign(:city, city)
       |> assign(:selected_route_id, nil)
       |> assign(:active_trip, nil)
@@ -214,6 +175,7 @@ defmodule HopinWeb.RideLive do
 
     if is_nil(rider) or is_nil(city) do
       socket
+      |> assign(:city_map, nil)
       |> assign(:routes, [])
       |> assign(:route, nil)
       |> assign(:flags, %{})
@@ -244,6 +206,7 @@ defmodule HopinWeb.RideLive do
 
       socket
       |> Greenlight.watch([rider, company, city])
+      |> assign(:city_map, Markets.map_for_city(city))
       |> assign(:routes, routes)
       |> assign(:route, route)
       |> assign(:selected_route_id, route.id)
@@ -253,6 +216,18 @@ defmodule HopinWeb.RideLive do
       |> assign(:quotes, quotes)
       |> assign(:selected_tier_id, selected_tier_id)
     end
+  end
+
+  defp rider_option_label(rider) do
+    parts =
+      [
+        rider.name,
+        rider.company && rider.company.name,
+        rider.home_city && rider.home_city.name
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    Enum.join(parts, " · ")
   end
 
   defp selected_quote(assigns) do
@@ -269,6 +244,15 @@ defmodule HopinWeb.RideLive do
 
   defp summarize_payload(map) when is_map(map), do: Jason.encode!(map)
   defp summarize_payload(other), do: inspect(other)
+
+  defp pin_label_x(x) when x > 430, do: x - 12
+  defp pin_label_x(x), do: x + 12
+
+  defp pin_label_anchor(x) when x > 430, do: "end"
+  defp pin_label_anchor(_x), do: "start"
+
+  defp pin_label_y(y) when y < 44, do: y + 18
+  defp pin_label_y(y), do: y - 10
 
   defp trip_progress_pct(%{total_seconds: total, eta_seconds: rem}) when total > 0 do
     round((total - rem) / total * 100) |> max(10) |> min(100)
@@ -298,30 +282,7 @@ defmodule HopinWeb.RideLive do
             <label for="rider-select" class="switcher-label">Rider</label>
             <select id="rider-select" name="rider_id" class="switcher-select">
               <option :for={r <- @riders} value={r.id} selected={r.id == @rider.id}>
-                <%= r.name %> · <%= String.capitalize(r.tier) %>
-              </option>
-            </select>
-          </form>
-
-          <form id="company-switcher-form" phx-change="select_company" class="switcher">
-            <label for="company-select" class="switcher-label">Company</label>
-            <select id="company-select" name="company_id" class="switcher-select">
-              <option value="" selected={is_nil(@company)}>Personal</option>
-              <option
-                :for={co <- @companies}
-                value={co.id}
-                selected={@company && co.id == @company.id}
-              >
-                <%= co.name %>
-              </option>
-            </select>
-          </form>
-
-          <form id="city-switcher-form" phx-change="select_city" class="switcher">
-            <label for="city-select" class="switcher-label">City</label>
-            <select id="city-select" name="city_id" class="switcher-select">
-              <option :for={c <- @cities} value={c.id} selected={c.id == @city.id}>
-                <%= c.name %>
+                <%= rider_option_label(r) %>
               </option>
             </select>
           </form>
@@ -414,24 +375,171 @@ defmodule HopinWeb.RideLive do
             </button>
           </div>
 
-          <div class="route-summary" data-testid="eta-map">
-            <div class="route-endpoints">
-              <strong><%= @route.pickup %></strong>
-              <span class={["route-line", @flags[:live_eta_v2].enabled && "v2"]}></span>
-              <strong><%= @route.dropoff %></strong>
-            </div>
+          <div class="map-frame" data-testid="eta-map">
+            <% {px, py} = @route.pickup_xy %>
+            <% {dx, dy} = @route.dropoff_xy %>
+            <svg viewBox="0 0 560 220" class="city-map-svg" role="img" aria-label={"Map of #{@city.name}"}>
+              <defs>
+                <pattern id="hopin-blocks" width="24" height="24" patternUnits="userSpaceOnUse">
+                  <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#e2e8f0" stroke-width="0.6" />
+                </pattern>
+                <linearGradient id="hopin-route-v2" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#10b981" />
+                  <stop offset="100%" stop-color="#0284c7" />
+                </linearGradient>
+                <radialGradient id="hopin-surge-glow">
+                  <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.34" />
+                  <stop offset="70%" stop-color="#f59e0b" stop-opacity="0.10" />
+                  <stop offset="100%" stop-color="#f59e0b" stop-opacity="0" />
+                </radialGradient>
+              </defs>
 
-            <div class="eta-line">
-              <%= if @flags[:live_eta_v2].enabled do %>
-                <span class="eta-v2-text" data-testid="live-eta-v2">
-                  Live ETA v2 · <%= @route.base_minutes %> min · <%= @route.traffic_note %>
-                </span>
-                <span><%= @route.on_time_pct %>% on-time</span>
-              <% else %>
-                <span data-testid="live-eta-v1">
-                  ~<%= @route.base_minutes %> min · <%= @route.distance_km %> km
-                </span>
-              <% end %>
+              <%!-- Land & city block grid --%>
+              <rect width="560" height="220" fill="#f3f5f8" />
+              <rect width="560" height="220" fill="url(#hopin-blocks)" opacity="0.65" />
+
+              <%!-- Parks --%>
+              <rect
+                :for={park <- @city_map.parks}
+                x={park.x}
+                y={park.y}
+                width={park.w}
+                height={park.h}
+                rx={park.rx}
+                fill="#dcfce7"
+                stroke="#bbf7d0"
+                stroke-width="1"
+              />
+
+              <%!-- Water bodies --%>
+              <path
+                :for={wp <- @city_map.water_paths}
+                d={wp}
+                fill="#dbeafe"
+                stroke="#bfdbfe"
+                stroke-width="1.2"
+              />
+
+              <%!-- Arterial roads --%>
+              <path
+                :for={road <- @city_map.roads}
+                d={road}
+                fill="none"
+                stroke="#ffffff"
+                stroke-width="4.5"
+                stroke-linecap="round"
+              />
+              <path
+                :for={road <- @city_map.roads}
+                d={road}
+                fill="none"
+                stroke="#e2e8f0"
+                stroke-width="1"
+                stroke-linecap="round"
+              />
+
+              <%!-- Neighborhood & water labels --%>
+              <text
+                :for={lbl <- @city_map.labels}
+                x={lbl.x}
+                y={lbl.y}
+                text-anchor="middle"
+                class={["map-area-label", Map.get(lbl, :water?, false) && "water"]}
+              >
+                <%= lbl.text %>
+              </text>
+
+              <%!-- Surge demand heat zone around pickup when :surge_pricing is ON --%>
+              <circle
+                :if={@flags[:surge_pricing].enabled}
+                cx={px}
+                cy={py}
+                r="52"
+                fill="url(#hopin-surge-glow)"
+              />
+
+              <%!-- Nearby vehicles (Autonomous pod appears live when :autonomous_rides is ON) --%>
+              <g :for={car <- @city_map.cars}>
+                <g :if={not car.av?}>
+                  <circle cx={car.x} cy={car.y} r="4.5" fill="#ffffff" stroke="#64748b" stroke-width="1.5" />
+                  <circle cx={car.x} cy={car.y} r="1.8" fill="#475569" />
+                </g>
+                <g :if={car.av? and @flags[:autonomous_rides].enabled}>
+                  <circle cx={car.x} cy={car.y} r="11" fill="#10b981" opacity="0.18" class="av-pulse" />
+                  <circle cx={car.x} cy={car.y} r="6" fill="#10b981" stroke="#ffffff" stroke-width="2" />
+                </g>
+              </g>
+
+              <%!-- Route path --%>
+              <path
+                d={@route.path_d}
+                fill="none"
+                stroke="#ffffff"
+                stroke-width="7.5"
+                stroke-linecap="round"
+                opacity="0.85"
+              />
+              <path
+                d={@route.path_d}
+                fill="none"
+                stroke={if @flags[:live_eta_v2].enabled, do: "url(#hopin-route-v2)", else: "#0f172a"}
+                stroke-width="3.75"
+                stroke-linecap="round"
+                class={if @flags[:live_eta_v2].enabled, do: "route-path-v2", else: nil}
+              />
+
+              <%!-- Pickup pin --%>
+              <circle cx={px} cy={py} r="7" fill="#ffffff" stroke="#0f172a" stroke-width="2.5" />
+              <circle cx={px} cy={py} r="2.6" fill="#0f172a" />
+              <text
+                x={pin_label_x(px)}
+                y={pin_label_y(py)}
+                text-anchor={pin_label_anchor(px)}
+                class="map-pin-label"
+              >
+                <%= @route.pickup_short %>
+              </text>
+
+              <%!-- Dropoff pin --%>
+              <rect
+                x={dx - 5.5}
+                y={dy - 5.5}
+                width="11"
+                height="11"
+                rx="2.5"
+                fill="#0f172a"
+                stroke="#ffffff"
+                stroke-width="2"
+              />
+              <text
+                x={pin_label_x(dx)}
+                y={pin_label_y(dy)}
+                text-anchor={pin_label_anchor(dx)}
+                class="map-pin-label"
+              >
+                <%= @route.dropoff_short %>
+              </text>
+            </svg>
+
+            <div class="map-footer">
+              <div class="map-route-names">
+                <strong><%= @route.pickup %></strong>
+                <span class="muted">→</span>
+                <strong><%= @route.dropoff %></strong>
+              </div>
+
+              <div class="eta-line">
+                <%= if @flags[:live_eta_v2].enabled do %>
+                  <span class="eta-v2-text" data-testid="live-eta-v2">
+                    Live ETA v2 · <%= @route.base_minutes %> min · <%= @route.traffic_note %>
+                  </span>
+                  <span><%= @route.on_time_pct %>% on-time</span>
+                <% else %>
+                  <span data-testid="live-eta-v1">
+                    ~<%= @route.base_minutes %> min · <%= @route.distance_km %> km
+                  </span>
+                <% end %>
+              </div>
             </div>
           </div>
 
@@ -534,6 +642,13 @@ defmodule HopinWeb.RideLive do
         </div>
 
         <div :if={@show_debug?}>
+          <div class="context-meta" data-testid="rider-context">
+            <span class="mono"><%= @rider.email %></span>
+            <span class="tag tag-neutral"><%= String.capitalize(@rider.tier) %></span>
+            <span :if={@company} class="tag tag-neutral"><%= @company.name %></span>
+            <span class="tag tag-neutral"><%= @city.name %></span>
+          </div>
+
           <div class="flag-list">
             <div :for={key <- @flag_order} class="flag-item" data-testid={"inspector-#{key}"}>
               <% eval = Map.fetch!(@flags, key) %>

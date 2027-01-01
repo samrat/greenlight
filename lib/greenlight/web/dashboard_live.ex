@@ -1343,6 +1343,12 @@ defmodule Greenlight.Web.DashboardLive do
           border-color: rgba(239, 68, 68, 0.4); background: var(--gl-danger-soft); color: var(--gl-danger-text);
         }
         #gl-root .gl-btn-deny:hover { background: rgba(239, 68, 68, 0.22); }
+        #gl-root .gl-btn-ghost {
+          background: transparent; border-color: transparent; color: var(--gl-muted);
+        }
+        #gl-root .gl-btn-ghost:hover {
+          background: var(--gl-subtle); border-color: var(--gl-border); color: var(--gl-text);
+        }
         #gl-root .gl-btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
         #gl-root .gl-seg {
           display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--gl-subtle);
@@ -2668,16 +2674,16 @@ defmodule Greenlight.Web.DashboardLive do
                   <%!-- ==================== SUB-TAB 4: AUDIT HISTORY & ROLLBACK ==================== --%>
                   <%= if @flag_subtab == "history" do %>
                     <div id="history-card" class="gl-card">
-                      <h3 class="gl-card-title">Audit Log &amp; 1-Click Rollback</h3>
+                      <h3 class="gl-card-title">Audit Log &amp; Point-in-Time Rollback</h3>
                       <div class="gl-muted" style="margin-bottom: 12px;">
-                        Every UI, Elixir API, and MCP change is snapshotted. Click Rollback to restore the exact prior state (including rollout, payload, rules, segments, and overrides).
+                        Every UI, Elixir API, and MCP change captures a full snapshot (rollout, payload, rules, segments, and overrides). Undo the latest change or restore the entire flag to any earlier point.
                       </div>
 
                       <%= if @audit_logs == [] do %>
                         <div class="gl-empty">No changes recorded yet for :<%= @selected_flag.key %>.</div>
                       <% else %>
                         <div id="audit-logs-list" class="gl-list">
-                          <%= for entry <- @audit_logs do %>
+                          <%= for {entry, idx} <- Enum.with_index(@audit_logs) do %>
                             <div id={"audit-log-#{entry.id}"} class="gl-list-row" style="align-items: flex-start;">
                               <div style="min-width: 0; flex: 1;">
                                 <div class="gl-flex">
@@ -2707,10 +2713,16 @@ defmodule Greenlight.Web.DashboardLive do
                                   id={"rollback-audit-#{entry.id}"}
                                   phx-click="rollback-audit"
                                   phx-value-id={entry.id}
-                                  class="gl-btn gl-btn-sm"
-                                  title="Restore flag to state immediately before this change"
+                                  class={["gl-btn gl-btn-sm", idx > 0 && "gl-btn-ghost"]}
+                                  title={
+                                    if idx == 0 do
+                                      "Undo this change and restore prior snapshot"
+                                    else
+                                      "Undo this change and the #{idx} newer #{if idx == 1, do: "change", else: "changes"} above it"
+                                    end
+                                  }
                                 >
-                                  Rollback
+                                  <%= if idx == 0, do: "Undo", else: "Undo to here" %>
                                 </button>
                               <% end %>
                             </div>
@@ -4375,31 +4387,50 @@ defmodule Greenlight.Web.DashboardLive do
   end
 
   defp resolve_confirm_modal(%{action: :rollback_audit, id: id} = pending, assigns) do
-    case Enum.find(assigns.audit_logs, &(to_string(&1.id) == to_string(id))) do
+    match =
+      assigns.audit_logs
+      |> Enum.with_index()
+      |> Enum.find(fn {e, _idx} -> to_string(e.id) == to_string(id) end)
+
+    case match do
       nil ->
         nil
 
-      entry ->
+      {entry, newer_count} ->
         flag_key = assigns.selected_key || entry.flag_key
         diff = Map.get(pending, :diff) || []
+        older? = newer_count > 0
+        newer_noun = if newer_count == 1, do: "change", else: "changes"
 
         body =
-          if diff != [] do
-            "This restores :#{flag_key} to its state immediately before this change, applying the following updates:"
+          cond do
+            diff == [] ->
+              ":#{flag_key} already matches its snapshot immediately before this change."
+
+            older? ->
+              "This rewinds :#{flag_key} to its full snapshot before this change (also reverting #{newer_count} newer #{newer_noun}), applying the following updates:"
+
+            true ->
+              "This undoes the latest change and restores :#{flag_key} to its prior snapshot, applying the following updates:"
+          end
+
+        subtitle =
+          if older? do
+            "Restoring state before \"#{entry.summary}\" (by #{entry.actor}) · reverts #{newer_count} newer #{newer_noun}"
           else
-            ":#{flag_key} already matches its state immediately before this change."
+            "Undoing \"#{entry.summary}\" (by #{entry.actor})"
           end
 
         %{
-          title_prefix: "Roll back ",
+          title_prefix: if(older?, do: "Restore ", else: "Roll back "),
           subject: ":#{flag_key}",
           mono_subject?: true,
           title_suffix: "?",
-          subtitle: "Restoring state before \"#{entry.summary}\" (by #{entry.actor})",
+          subtitle: subtitle,
           body: body,
           badges: diff,
           diff_badges?: true,
-          confirm_label: "Roll back flag",
+          confirm_label: if(older?, do: "Restore snapshot", else: "Roll back flag"),
           confirm_class: "gl-btn-deny"
         }
     end
